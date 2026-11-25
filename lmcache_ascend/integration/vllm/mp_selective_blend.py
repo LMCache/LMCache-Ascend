@@ -11,8 +11,8 @@ from lmcache.integration.vllm.mp_blend_client import (
     BlendCoverageTask,
     LMCacheMPSelectiveConnector,
 )
-from lmcache.logging import init_logger
-from lmcache.v1.multiprocess.token_codec import unpack_token_ids
+from lmcache.utils import init_logger
+from lmcache.v1.common.token_codec import unpack_token_ids
 import torch
 
 # First Party

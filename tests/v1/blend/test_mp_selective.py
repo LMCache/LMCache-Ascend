@@ -304,7 +304,7 @@ def test_tp_load_failure_computes_coverage_before_tail(
 
     # Third Party
     from lmcache.integration.vllm.mp_blend_client import BlendCoverageTask
-    from lmcache.v1.multiprocess.custom_types import CBMatchResult, IPCCacheServerKey
+    from lmcache.v1.common.custom_types import CBMatchResult, IPCCacheServerKey
 
     # First Party
     from lmcache_ascend.integration.vllm import mp_selective_blend as module
