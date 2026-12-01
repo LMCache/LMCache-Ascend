@@ -110,8 +110,10 @@ def _get_npu_soc():
     Retrieves the NPU SoC version by parsing the output of the npu-smi command.
 
     This function handles two known output formats:
-    1. Standard format with "Chip Name" (e.g., Ascend910B4).
-    2. A newer format with both "Chip Name" and "NPU Name" (e.g., Ascend910_9392).
+    1. Only "Chip Name" (e.g., "910B4" on Atlas A2): prefixed with "Ascend"
+       when the board omits it, giving "Ascend910B4".
+    2. Both "Chip Name" and "NPU Name" (e.g., "Ascend910" and "9382" on
+       Atlas A3): joined as "Ascend910_9382".
 
     Returns:
         str: The determined SoC version string.
