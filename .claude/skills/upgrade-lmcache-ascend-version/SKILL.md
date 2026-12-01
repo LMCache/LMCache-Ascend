@@ -359,15 +359,7 @@ Find and replace in ALL of these files:
 
 Use the `Edit` tool with `replace_all: true` on each file for the `pip install lmcache==` or `LMCACHE_TAG=` lines.
 
-### 7c. README
-
-`README.md` carries no compatibility matrix or installation commands: `main`
-tracks the LMCache `dev` branch, and version pairing and installation are
-documented in the upstream NPU docs
-(https://docs.lmcache.ai/platform/devices/npu/index.html). Nothing to update
-here.
-
-### 7d. Bump version in Dockerfiles (version-only refresh)
+### 7c. Bump version in Dockerfiles (version-only refresh)
 
 This step updates version numbers across Docker files when LMCache-Ascend has
 a new release that only bumps the upstream LMCache version (no source code
@@ -448,3 +440,7 @@ Typical files that may be updated include:
 - `integration/vllm/vllm_v1_adapter.py`
 - `integration/sglang/sglang_adapter.py`
 - CI and Docker files (`.github/workflows/build-and-test.yml`, `docker/Dockerfile.*`)
+
+### Files to leave untouched
+
+- `README.md` — it carries no compatibility matrix or installation commands. `main` tracks the LMCache `dev` branch; version pairing and installation live in the upstream NPU docs (https://docs.lmcache.ai/platform/devices/npu/index.html).
