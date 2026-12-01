@@ -440,7 +440,3 @@ Typical files that may be updated include:
 - `integration/vllm/vllm_v1_adapter.py`
 - `integration/sglang/sglang_adapter.py`
 - CI and Docker files (`.github/workflows/build-and-test.yml`, `docker/Dockerfile.*`)
-
-### Files to leave untouched
-
-- `README.md` — it carries no compatibility matrix or installation commands. `main` tracks the LMCache `dev` branch; version pairing and installation live in the upstream NPU docs (https://docs.lmcache.ai/platform/devices/npu/index.html).
