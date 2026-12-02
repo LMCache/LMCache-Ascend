@@ -47,6 +47,11 @@ struct CBScatterVar {
   int n_tok;
 };
 
+// StagingCopy.host_offset (-1 in the int64 table) of a device-to-device row:
+// copies a slot an earlier row of the same step staged, so a repeated chunk
+// crosses H2D once.
+constexpr size_t kCBStagingD2D = static_cast<size_t>(-1);
+
 struct CBRetrieveStep {
   std::vector<StagingCopy> staging;
   std::vector<CBRopeVar> ropes;

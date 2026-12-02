@@ -19,9 +19,7 @@ public:
        uint64_t numTokensEachFrontCore, uint64_t numTokensEachTailCore,
        uint64_t loopTimeEachFrontCore, uint64_t loopTimeEachTailCore,
        uint64_t numTokensFrontCoreLastLoop, uint64_t numTokensTailCoreLastLoop,
-       TPipe* pipe, bool usePositionRange = false,
-       uint64_t oldPositionStart = 0, uint64_t newPositionStart = 0,
-       uint64_t positionSlots = 1);
+       TPipe* pipe);
 
   __aicore__ inline void Process();
   __aicore__ inline void Compute(uint64_t index, uint64_t loopN);
@@ -76,17 +74,13 @@ __aicore__ inline void FusedRopeFP32<T>::Init(
     uint64_t numTokensTailCoreEachLoop, uint64_t numTokensEachFrontCore,
     uint64_t numTokensEachTailCore, uint64_t loopTimeEachFrontCore,
     uint64_t loopTimeEachTailCore, uint64_t numTokensFrontCoreLastLoop,
-    uint64_t numTokensTailCoreLastLoop, TPipe* pipe, bool usePositionRange,
-    uint64_t oldPositionStart, uint64_t newPositionStart,
-    uint64_t positionSlots) {
+    uint64_t numTokensTailCoreLastLoop, TPipe* pipe) {
   this->InitData(coreNumUse, numTokens, numHeads, headSize, rotaryDim,
                  kLeadingDimension, isNeoxStyle, frontCore, tailCore,
                  numTokensFrontCoreEachLoop, numTokensTailCoreEachLoop,
                  numTokensEachFrontCore, numTokensEachTailCore,
                  loopTimeEachFrontCore, loopTimeEachTailCore,
                  numTokensFrontCoreLastLoop, numTokensTailCoreLastLoop);
-  this->SetPositionRange(usePositionRange, oldPositionStart, newPositionStart,
-                         positionSlots);
 
   headBlockLen = static_cast<uint16_t>(this->headSize / ELE_NUM_FP32);
   rotaryBlockLen = static_cast<uint16_t>(this->rotaryDim / ELE_NUM_FP32);
@@ -100,12 +94,10 @@ __aicore__ inline void FusedRopeFP32<T>::Init(
         (this->blockIdx_ - this->frontCore) * this->numTokensEachTailCore;
   }
 
-  if (!usePositionRange) {
-    oldPositionIdGM.SetGlobalBuffer((__gm__ uint64_t*)oldPositionId +
-                                    blockOffset);
-    newPositionIdGM.SetGlobalBuffer((__gm__ uint64_t*)newPositionId +
-                                    blockOffset);
-  }
+  oldPositionIdGM.SetGlobalBuffer((__gm__ uint64_t*)oldPositionId +
+                                  blockOffset);
+  newPositionIdGM.SetGlobalBuffer((__gm__ uint64_t*)newPositionId +
+                                  blockOffset);
   keyInGM.SetGlobalBuffer((__gm__ T*)keyIn +
                           blockOffset * this->kLeadingDimension);
   cosSinCacheGM.SetGlobalBuffer((__gm__ T*)cosSinCache);
@@ -175,7 +167,7 @@ __aicore__ inline void FusedRopeFP32<T>::ReverseRope(
   uint64_t localStartAddr = 0;
   for (uint32_t i = 0; i < loopN; ++i) {
     uint64_t offsetPos = this->numTokensEachLoopCurrentCore * index + i;
-    uint64_t pos = this->OldPosition(oldPositionIdGM, offsetPos, blockOffset);
+    uint64_t pos = oldPositionIdGM.GetValue(offsetPos);
     PipeBarrier<PIPE_ALL>();
     DataCopy(inCosSin, cosSinCacheGM[pos * this->rotaryDim],
              {1, calBlockLen, 0, 0});
@@ -198,7 +190,7 @@ __aicore__ inline void FusedRopeFP32<T>::ReverseRope(
   localStartAddr = 0;
   for (uint32_t i = 0; i < loopN; ++i) {
     uint64_t offsetPos = this->numTokensEachLoopCurrentCore * index + i;
-    uint64_t pos = this->OldPosition(oldPositionIdGM, offsetPos, blockOffset);
+    uint64_t pos = oldPositionIdGM.GetValue(offsetPos);
     DataCopy(inCosSin,
              cosSinCacheGM[pos * this->rotaryDim + this->rotaryDim / 2],
              {1, calBlockLen, 0, 0});
@@ -250,7 +242,7 @@ __aicore__ inline void FusedRopeFP32<T>::Rope(
   uint64_t localStartAddr = 0;
   for (uint32_t i = 0; i < loopN; ++i) {
     uint64_t offsetPos = this->numTokensEachLoopCurrentCore * index + i;
-    uint64_t pos = this->NewPosition(newPositionIdGM, offsetPos, blockOffset);
+    uint64_t pos = newPositionIdGM.GetValue(offsetPos);
     DataCopy(inCosSin, cosSinCacheGM[pos * this->rotaryDim],
              {1, calBlockLen, 0, 0});
     PipeBarrier<PIPE_ALL>();
@@ -271,7 +263,7 @@ __aicore__ inline void FusedRopeFP32<T>::Rope(
   localStartAddr = 0;
   for (uint32_t i = 0; i < loopN; ++i) {
     uint64_t offsetPos = this->numTokensEachLoopCurrentCore * index + i;
-    uint64_t pos = this->NewPosition(newPositionIdGM, offsetPos, blockOffset);
+    uint64_t pos = newPositionIdGM.GetValue(offsetPos);
     DataCopy(inCosSin,
              cosSinCacheGM[pos * this->rotaryDim + this->rotaryDim / 2],
              {1, calBlockLen, 0, 0});

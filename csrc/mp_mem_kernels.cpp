@@ -721,7 +721,6 @@ prepare_token_transfer_layout(EngineKVFormat format, int32_t num_layers,
                               int32_t element_size, int64_t page_buffer_size,
                               int32_t block_size, int64_t block_stride_elems,
                               int64_t mla_latent_bytes) {
-  // The device address calculation implements only these two K/V layouts.
   const bool fmt2 = format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS;
   const bool mla = format == EngineKVFormat::NL_X_NP_X_NB_BS_ONE_HS;
   TORCH_CHECK(fmt2 || mla || format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS,
@@ -734,8 +733,7 @@ prepare_token_transfer_layout(EngineKVFormat format, int32_t num_layers,
               "token KV transfer element_size must be 1, 2 or 4");
   TORCH_CHECK(block_stride_elems >= 0,
               "token KV transfer block stride must be non-negative");
-  const int64_t row_bytes =
-      checked_mul(hidden_elems, element_size, "token transfer row bytes");
+  const int64_t row_bytes = hidden_elems * element_size;
   // Independent token work items must not share a 32-byte GM write granule.
   // Each work item stages a whole row in UB; there is no segmentation path.
   TORCH_CHECK(row_bytes % 32 == 0 &&
@@ -747,42 +745,22 @@ prepare_token_transfer_layout(EngineKVFormat format, int32_t num_layers,
                     mla_latent_bytes % 32 == 0 &&
                     (row_bytes - mla_latent_bytes) % 32 == 0,
                 "MLA token transfer requires aligned latent/RoPE plane widths");
-    // The MLA connector validates that BOTH receiver planes are contiguous.
-    // A reported first-plane stride must agree with that tight layout.
     TORCH_CHECK(block_stride_elems == 0 ||
-                    checked_mul(block_stride_elems, element_size,
-                                "MLA reported stride") ==
-                        checked_mul(block_size, mla_latent_bytes,
-                                    "MLA latent stride"),
+                    block_stride_elems * element_size ==
+                        static_cast<int64_t>(block_size) * mla_latent_bytes,
                 "MLA token transfer requires tight, unpadded cache planes");
-    checked_mul(page_buffer_size, row_bytes, "MLA cache span");
-    checked_mul(checked_mul(num_layers, slot_tokens, "MLA layer slots"),
-                row_bytes, "MLA staging bytes");
     return {num_layers, slot_tokens, block_size, page_buffer_size,
             row_bytes, 0, false, mla_latent_bytes};
   }
   TORCH_CHECK(mla_latent_bytes == 0,
               "MLA plane widths require format 17");
-  const int64_t plane_span =
-      checked_mul(block_size, row_bytes, "token transfer plane span");
   const int64_t tight_stride =
-      checked_mul(fmt2 ? 2 : 1, plane_span, "token transfer tight stride");
+      static_cast<int64_t>(fmt2 ? 2 : 1) * block_size * row_bytes;
   const int64_t stride = block_stride_elems > 0
-                             ? checked_mul(block_stride_elems, element_size,
-                                           "token transfer stride")
+                             ? block_stride_elems * element_size
                              : tight_stride;
-  // A block must cover all its planes and preserve row alignment in the next
-  // block. Only the block axis may be padded; rows within a plane are dense.
   TORCH_CHECK(stride >= tight_stride && stride % 32 == 0,
               "token KV transfer block stride is too small or unaligned");
-  const int64_t last_block = (page_buffer_size - 1) / block_size;
-  checked_add(checked_mul(last_block, stride, "token transfer engine span"),
-              tight_stride, "token transfer engine span");
-  checked_mul(checked_mul(2, num_layers, "token transfer planes"),
-              checked_mul(slot_tokens, row_bytes, "token transfer layer bytes"),
-              "token transfer buffer bytes");
-  checked_mul(checked_mul(2, num_layers, "token transfer planes"), slot_tokens,
-              "token transfer maximum work");
   return {num_layers, slot_tokens, block_size, page_buffer_size,
           row_bytes,  stride,      fmt2, 0};
 }

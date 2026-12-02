@@ -40,15 +40,11 @@ enum class EngineKVFormat : int {
   NL_X_NP_X_NB_BS_ONE_HS = 17,
 };
 
-// Compile-time shape descriptor, field-for-field aligned with upstream
-// PageBufferShapeDesc in LMCache csrc/kv_transfer_plan_types.h.
+// Ascend-owned descriptor. Import shared geometry by field at the Python
+// boundary; the per-plane engine offsets below are private to this backend.
 // block_stride_elems honours engine-side dim-0 padding when > 0, else
 // falls back to the tight bs * nh * hs stride.
-//
-// Must stay byte-identical to upstream's struct, trailing fields included:
-// upstream's make_page_buffer_shape_desc hands this module its own
-// lmcache_native instance (pybind11 accepts it by C++ type name), and the
-// by-value copy at the module boundary would read past a smaller object.
+namespace lmcache_ascend {
 struct PageBufferShapeDesc {
   int kv_size;
   int nl;
@@ -85,6 +81,9 @@ struct PageBufferShapeDesc {
   }
 };
 
+} // namespace lmcache_ascend
+using lmcache_ascend::PageBufferShapeDesc;
+
 // Object-group transfer plan types (upstream mp_mem_kernels.cuh:80-116).
 struct StagingCopy {
   uintptr_t dest;
@@ -106,6 +105,7 @@ struct BatchStep {
   std::vector<LaunchVar> launches;
 };
 
+namespace lmcache_ascend {
 struct KernelGroupSpec {
   uintptr_t paged_buffer_ptrs;
   std::vector<int64_t> lmcache_objects_ptrs;
@@ -115,6 +115,9 @@ struct KernelGroupSpec {
   uintptr_t block_ids_base;
   int64_t block_ids_capacity;
 };
+
+} // namespace lmcache_ascend
+using lmcache_ascend::KernelGroupSpec;
 
 // Plan executor: enqueues every staging copy and kernel launch described by
 // batch_steps within a single GIL release (configured at the pybind layer).

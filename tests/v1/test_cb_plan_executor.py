@@ -662,6 +662,27 @@ def test_cb_plan_rerope_matches_target_position_recompute(
 
 
 @requires_npu
+def test_cb_plan_copies_repeated_device_slots_in_order() -> None:
+    device = torch.device("npu:0")
+    source = torch.arange(128, dtype=torch.int32, device=device)
+    first = torch.zeros_like(source)
+    second = torch.zeros_like(source)
+    nbytes = source.numel() * source.element_size()
+    staging = np.array(
+        [
+            [first.data_ptr(), source.data_ptr(), nbytes, -1],
+            [second.data_ptr(), first.data_ptr(), nbytes, -1],
+        ],
+        dtype=np.int64,
+    )
+    steps = np.array([[2, 0, 0]], dtype=np.int64)
+    lmc_ops.execute_cb_retrieve_plan_flat(
+        device, 4096, [], staging, _empty_table(), _empty_table(), steps
+    )
+    assert torch.equal(second.cpu(), source.cpu())
+
+
+@requires_npu
 def test_cb_plan_releases_gil_during_native_execution() -> None:
     """Another Python thread must run before the native call returns.
 

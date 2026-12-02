@@ -211,17 +211,13 @@ void rotary_embedding_k_fused(torch::Tensor &oldPositions,
   cmd.Run();
 }
 
-void rotary_embedding_k_fused_range_on_stream(
-    uintptr_t key, uintptr_t cos_sin_cache, int64_t old_st, int64_t cur_st,
-    int64_t slot_tokens, int64_t num_layers, int64_t head_size,
-    int64_t head_stride, int64_t num_kv_heads, int64_t rot_dim,
+void rotary_embedding_k_fused_staged_on_stream(
+    uintptr_t key, uintptr_t cos_sin_cache, int64_t *old_positions,
+    int64_t *new_positions, int64_t slot_tokens, int64_t num_layers,
+    int64_t head_size, int64_t head_stride, int64_t num_kv_heads, int64_t rot_dim,
     int key_scalar_type, int cache_scalar_type, bool is_neox, void *stream) {
   TORCH_CHECK(key != 0 && cos_sin_cache != 0,
               "CacheBlend re-RoPE pointers must be non-null");
-  TORCH_CHECK(old_st >= 0 && cur_st >= 0,
-              "CacheBlend re-RoPE positions must be non-negative");
-  TORCH_CHECK(slot_tokens > 0 && num_layers > 0,
-              "CacheBlend re-RoPE geometry must be positive");
   TORCH_CHECK(head_size > 0 && head_stride >= head_size &&
                   (head_stride == head_size || num_kv_heads == 1),
               "CacheBlend re-RoPE supports dense heads or one strided MLA head");
@@ -230,7 +226,7 @@ void rotary_embedding_k_fused_range_on_stream(
               "Invalid CacheBlend re-RoPE head geometry");
   TORCH_CHECK(stream != nullptr, "CacheBlend re-RoPE stream is null");
 
-  // The range kernel dispatches K and cos/sin through the same template type.
+  // The fused kernel dispatches K and cos/sin through the same template type.
   TORCH_CHECK(cache_scalar_type == key_scalar_type,
               "CacheBlend re-RoPE requires matching KV and cos/sin dtypes");
   const auto scalar_type = static_cast<at::ScalarType>(key_scalar_type);
@@ -258,13 +254,13 @@ void rotary_embedding_k_fused_range_on_stream(
   params.numHeads = static_cast<uint64_t>(num_kv_heads);
   params.tilingKey = tiling_key;
   ComputeTilingGeometry(params);
-  TORCH_CHECK(params.numHeads == static_cast<uint64_t>(num_kv_heads),
-              "CacheBlend re-RoPE head count does not match the K row");
 
-  kvcache_ops::rotary_embedding_range_kernel_dispatch(
-      params.coreNumUse, stream, reinterpret_cast<uint8_t *>(key),
-      reinterpret_cast<uint8_t *>(cos_sin_cache), static_cast<uint64_t>(old_st),
-      static_cast<uint64_t>(cur_st), static_cast<uint64_t>(slot_tokens),
+  auto *key_ptr = reinterpret_cast<uint8_t *>(key);
+  kvcache_ops::rotary_embedding_kernel_dispatch(
+      params.coreNumUse, stream,
+      reinterpret_cast<uint8_t *>(old_positions),
+      reinterpret_cast<uint8_t *>(new_positions),
+      key_ptr, reinterpret_cast<uint8_t *>(cos_sin_cache), key_ptr,
       params.numTokens, params.numHeads, params.headSize, params.rotaryDim,
       params.kLeadingDimension, params.isNeoxStyle, params.frontCore,
       params.tailCore, params.numTokensFrontCoreEachLoop,

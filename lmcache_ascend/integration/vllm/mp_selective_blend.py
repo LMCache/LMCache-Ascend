@@ -76,13 +76,6 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
         self.selective_config = SelectiveConfig(
             ratio=float(get_config("lmcache.mp.blend_recompute_ratio", 0.15)),
             check_layer=get_config("lmcache.mp.blend_check_layer", 1),
-            selection_metric=get_config("lmcache.mp.blend_selection_metric", "k"),
-            debug_selected_positions=get_config(
-                "lmcache.mp.blend_debug_selected_positions", False
-            ),
-            refresh_check_layer=get_config(
-                "lmcache.mp.blend_refresh_check_layer", False
-            ),
         )
         if cfg.speculative_config is not None:
             raise ValueError(
@@ -127,7 +120,7 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
 
     def run_mla_reference(
         self, model: Any, *args: Any, **kwargs: Any
-    ) -> dict[str, Any]:
+    ) -> torch.Tensor | None:
         """Supply a native eager context sized to each selective layer call."""
         from contextlib import contextmanager
 
@@ -254,7 +247,7 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
                 if all_loaded and isinstance(task, MergedCoverageTask)
                 else 0
             )
-            stats = executor(
+            tail_hidden = executor(
                 forward_context.model_instance,
                 self.selective_caches,
                 unpack_token_ids(task.key.token_bytes)[: task.coverage_end + tail],
@@ -266,10 +259,8 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
                 computed_prefix_tokens=ready,
                 **({"output_tail_tokens": tail} if tail else {}),
             )
-            if tail:
-                forward_context.lmcache_merged_tail_hidden_states = stats.pop(
-                    "tail_hidden_states"
-                )
+            if tail and tail_hidden is not None:
+                forward_context.lmcache_merged_tail_hidden_states = tail_hidden
                 stats["merged_tail_tokens"] = tail
         logger.info(
             "MP_BLEND_EVENT %s",
