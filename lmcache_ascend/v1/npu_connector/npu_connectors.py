@@ -388,10 +388,12 @@ class VLLMBufferLayerwiseNPUConnector(VLLMBufferLayerwiseGPUConnector):
         ``single_layer_kv_transfer`` pybind only accepts as tuples.
         """
         super().initialize_kvcaches_ptr(**kwargs)
-        if self.kvcaches is not None:
+        # getattr keeps mypy off the upstream-inherited attribute: declaring it
+        # would type it Optional and flag every other index access in the class.
+        kvcaches = getattr(self, "kvcaches", None)
+        if kvcaches is not None:
             self.kvcaches = [
-                tuple(layer) if isinstance(layer, list) else layer
-                for layer in self.kvcaches
+                tuple(layer) if isinstance(layer, list) else layer for layer in kvcaches
             ]
 
     def _lazy_initialize_buffer(self, kv_caches):
