@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// C++ host layer for the block-level MP-mode KV transfer (mirrors upstream
-// LMCache csrc/mp_mem_kernels.cu).
+// C++ host layer for block-level and token-level MP-mode KV transfers.
+// The block executor mirrors upstream
+// LMCache csrc/mp_mem_kernels.cu.
 //
 // Design contract:
 //   - prepare_group resolves a PageBufferShapeDesc + EngineKVFormat into the
@@ -19,6 +20,7 @@
 #include "mp_mem_kernels.h"
 
 #include "kernels/multi_layer/multi_layer_block_mem_kernels.h"
+#include "kernels/multi_layer/multi_layer_token_mem_kernels.h"
 #include "utils.h"
 
 #include <acl/acl.h>
@@ -709,4 +711,89 @@ void execute_object_group_transfer(
       do_staging(batch_steps[step_idx].staging);
     }
   }
+}
+
+namespace {
+
+kvcache_ops::TokenKVTransferLayout
+prepare_token_transfer_layout(EngineKVFormat format, int32_t num_layers,
+                              int32_t slot_tokens, int64_t hidden_elems,
+                              int32_t element_size, int64_t page_buffer_size,
+                              int32_t block_size, int64_t block_stride_elems,
+                              int64_t mla_latent_bytes) {
+  const bool fmt2 = format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS;
+  const bool mla = format == EngineKVFormat::NL_X_NP_X_NB_BS_ONE_HS;
+  TORCH_CHECK(fmt2 || mla || format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS,
+              "token KV transfer supports formats 2, 16 and declared MLA 17, got ",
+              static_cast<int>(format));
+  TORCH_CHECK(num_layers > 0 && slot_tokens > 0 && hidden_elems > 0 &&
+                  page_buffer_size > 0 && block_size > 0,
+              "token KV transfer dimensions must be positive");
+  TORCH_CHECK(element_size == 1 || element_size == 2 || element_size == 4,
+              "token KV transfer element_size must be 1, 2 or 4");
+  TORCH_CHECK(block_stride_elems >= 0,
+              "token KV transfer block stride must be non-negative");
+  const int64_t row_bytes = hidden_elems * element_size;
+  // Independent token work items must not share a 32-byte GM write granule.
+  // Each work item stages a whole row in UB; there is no segmentation path.
+  TORCH_CHECK(row_bytes % 32 == 0 &&
+                  row_bytes <= kvcache_ops::kTokenTransferUbBytes,
+              "token transfer row bytes must be a multiple of 32 and at most ",
+              kvcache_ops::kTokenTransferUbBytes, ", got ", row_bytes);
+  if (mla) {
+    TORCH_CHECK(mla_latent_bytes > 0 && mla_latent_bytes < row_bytes &&
+                    mla_latent_bytes % 32 == 0 &&
+                    (row_bytes - mla_latent_bytes) % 32 == 0,
+                "MLA token transfer requires aligned latent/RoPE plane widths");
+    TORCH_CHECK(block_stride_elems == 0 ||
+                    block_stride_elems * element_size ==
+                        static_cast<int64_t>(block_size) * mla_latent_bytes,
+                "MLA token transfer requires tight, unpadded cache planes");
+    return {num_layers, slot_tokens, block_size, page_buffer_size,
+            row_bytes, 0, false, mla_latent_bytes};
+  }
+  TORCH_CHECK(mla_latent_bytes == 0,
+              "MLA plane widths require format 17");
+  const int64_t tight_stride =
+      static_cast<int64_t>(fmt2 ? 2 : 1) * block_size * row_bytes;
+  const int64_t stride = block_stride_elems > 0
+                             ? block_stride_elems * element_size
+                             : tight_stride;
+  TORCH_CHECK(stride >= tight_stride && stride % 32 == 0,
+              "token KV transfer block stride is too small or unaligned");
+  return {num_layers, slot_tokens, block_size, page_buffer_size,
+          row_bytes,  stride,      fmt2, 0};
+}
+
+} // namespace
+
+void multi_layer_token_kv_transfer_on_stream(
+    uintptr_t paged_kv_ptrs, uintptr_t lmc_buffer, uintptr_t slot_mapping,
+    int32_t num_tokens, TransferDirection direction, EngineKVFormat format,
+    int32_t num_layers, int32_t slot_tokens, int64_t hidden_elems,
+    int32_t element_size, int64_t page_buffer_size, int32_t block_size,
+    int64_t block_stride_elems, uint32_t aiv_num, aclrtStream stream,
+    int64_t mla_latent_bytes) {
+  // Resolve and check the token kernel geometry at its launch entry.
+  const auto layout = prepare_token_transfer_layout(
+      format, num_layers, slot_tokens, hidden_elems, element_size,
+      page_buffer_size, block_size, block_stride_elems, mla_latent_bytes);
+  TORCH_CHECK(num_tokens >= 0 && num_tokens <= layout.slot_tokens,
+              "token transfer count exceeds source capacity");
+  TORCH_CHECK(direction == TransferDirection::H2D ||
+                  direction == TransferDirection::D2H,
+              "invalid token transfer direction");
+  if (num_tokens == 0) {
+    return;
+  }
+  TORCH_CHECK(paged_kv_ptrs && lmc_buffer && slot_mapping && stream && aiv_num,
+              "token transfer requires non-null pointers/stream and AIV cores");
+  const int64_t work = static_cast<int64_t>(layout.num_layers) * 2 * num_tokens;
+  const uint32_t block_dim =
+      static_cast<uint32_t>(std::min<int64_t>(aiv_num, work));
+  kvcache_ops::multi_layer_token_kv_transfer_kernel(
+      block_dim, stream, reinterpret_cast<uint8_t *>(paged_kv_ptrs),
+      reinterpret_cast<uint8_t *>(lmc_buffer),
+      reinterpret_cast<uint8_t *>(slot_mapping), num_tokens, layout,
+      direction == TransferDirection::D2H);
 }
