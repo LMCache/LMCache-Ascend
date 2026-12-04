@@ -12,13 +12,13 @@ from __future__ import annotations
 import sys
 import threading
 
-# First Party
-import lmcache_ascend.c_ops as lmc_ops
-
 # Third Party
 import numpy as np
 import pytest
 import torch
+
+# First Party
+import lmcache_ascend.c_ops as lmc_ops
 
 requires_npu = pytest.mark.skipif(
     not (hasattr(torch, "npu") and torch.npu.is_available()),
@@ -369,7 +369,7 @@ def test_cb_plan_serial_staging_scatter_cross_block_and_padding(
 @pytest.mark.parametrize("is_neox", [True, False], ids=["neox", "gptj"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("engine_format", [FMT2, FMT16])
-def test_cb_plan_range_rerope_matches_explicit_positions(
+def test_cb_plan_rerope_and_scatter_match_explicit_positions(
     is_neox: bool, dtype: torch.dtype, engine_format: int
 ) -> None:
     device = torch.device("npu:0")
@@ -735,14 +735,6 @@ def test_cb_plan_releases_gil_during_native_execution() -> None:
     assert observed_during_call, "native executor held the GIL for its entire call"
 
 
-@pytest.mark.parametrize("is_neox", [True, False], ids=["neox", "gptj"])
-@pytest.mark.xfail(
-    run=False, strict=True, reason="RFC #354 P4: FP8 ramp not implemented"
-)
-def test_cb_plan_fp8_ramp_deferred(is_neox) -> None:
-    """Explicit deferred coverage, not an FP8 numerical test or a passing UT."""
-
-
 @requires_npu
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("capacity", [5, 128, 4097])
@@ -759,10 +751,12 @@ def test_mla_plan_relocates_rope_and_scatters_unequal_planes(
     unit_cache, inv_freq = _rope_cache(rope, capacity + 12, dtype, device)
     amplitude = 1.25
     stored_rope = (
-        _rope_reference(raw, torch.arange(2, 2 + capacity), inv_freq, is_neox) * amplitude
+        _rope_reference(raw, torch.arange(2, 2 + capacity), inv_freq, is_neox)
+        * amplitude
     ).to(dtype)
     target_rope = (
-        _rope_reference(raw, torch.arange(11, 11 + capacity), inv_freq, is_neox) * amplitude
+        _rope_reference(raw, torch.arange(11, 11 + capacity), inv_freq, is_neox)
+        * amplitude
     ).to(dtype)
     content = torch.randn((nl, capacity, latent), generator=generator).to(dtype)
     temp = torch.cat((content, stored_rope.flatten(2)), -1)[None].to(device)

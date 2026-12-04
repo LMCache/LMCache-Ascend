@@ -26,7 +26,8 @@ at::Tensor prepare_rope_positions(const torch::Device &device, int group_idx,
         continue;
       }
       TORCH_CHECK(rope.slot_idx >= 0 &&
-                      rope.slot_idx < static_cast<int>(group.temp_buffer_ptrs.size()),
+                      rope.slot_idx <
+                          static_cast<int>(group.temp_buffer_ptrs.size()),
                   "CBRopeVar.slot_idx out of range: ", rope.slot_idx);
       TORCH_CHECK(rope.old_st >= 0 && rope.cur_st >= 0,
                   "CacheBlend re-RoPE positions must be non-negative");
@@ -40,6 +41,10 @@ at::Tensor prepare_rope_positions(const torch::Device &device, int group_idx,
 
   TORCH_CHECK(group.slot_tokens > 0 && group.num_layers > 0,
               "CacheBlend re-RoPE geometry must be positive");
+  validate_rope_staged_group(group.cos_sin_cache, group.head_size,
+                             group.rope_head_stride, group.rope_num_kv_heads,
+                             group.rot_dim, group.key_scalar_type,
+                             group.cache_scalar_type);
   const auto options = at::TensorOptions().dtype(at::kLong);
   auto host_starts = at::empty({static_cast<int64_t>(starts.size()), 1},
                                options.device(at::kCPU).pinned_memory(true));
@@ -75,11 +80,12 @@ void execute_cb_retrieve_plan(const torch::Device &device,
   for (const auto &step : steps) {
     for (const auto &copy : step.staging) {
       if (copy.host_offset == kCBStagingD2D) {
-        const aclError ret = aclrtMemcpyAsync(
-            reinterpret_cast<void *>(copy.dest), copy.nbytes,
-            reinterpret_cast<const void *>(copy.src), copy.nbytes,
-            ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
-        TORCH_CHECK(ret == ACL_ERROR_NONE, "CB device staging copy failed: ", ret);
+        const aclError ret =
+            aclrtMemcpyAsync(reinterpret_cast<void *>(copy.dest), copy.nbytes,
+                             reinterpret_cast<const void *>(copy.src),
+                             copy.nbytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+        TORCH_CHECK(ret == ACL_ERROR_NONE,
+                    "CB device staging copy failed: ", ret);
         continue;
       }
       lmcache_memcpy_async_on_stream(copy.dest, copy.src, copy.nbytes,

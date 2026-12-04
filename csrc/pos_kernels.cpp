@@ -211,21 +211,19 @@ void rotary_embedding_k_fused(torch::Tensor &oldPositions,
   cmd.Run();
 }
 
-void rotary_embedding_k_fused_staged_on_stream(
-    uintptr_t key, uintptr_t cos_sin_cache, int64_t *old_positions,
-    int64_t *new_positions, int64_t slot_tokens, int64_t num_layers,
-    int64_t head_size, int64_t head_stride, int64_t num_kv_heads, int64_t rot_dim,
-    int key_scalar_type, int cache_scalar_type, bool is_neox, void *stream) {
-  TORCH_CHECK(key != 0 && cos_sin_cache != 0,
-              "CacheBlend re-RoPE pointers must be non-null");
-  TORCH_CHECK(head_size > 0 && head_stride >= head_size &&
-                  (head_stride == head_size || num_kv_heads == 1),
-              "CacheBlend re-RoPE supports dense heads or one strided MLA head");
+void validate_rope_staged_group(uintptr_t cos_sin_cache, int64_t head_size,
+                                int64_t head_stride, int64_t num_kv_heads,
+                                int64_t rot_dim, int key_scalar_type,
+                                int cache_scalar_type) {
+  TORCH_CHECK(cos_sin_cache != 0,
+              "CacheBlend re-RoPE cos_sin_cache pointer must be non-null");
+  TORCH_CHECK(
+      head_size > 0 && head_stride >= head_size &&
+          (head_stride == head_size || num_kv_heads == 1),
+      "CacheBlend re-RoPE supports dense heads or one strided MLA head");
   TORCH_CHECK(num_kv_heads > 0 && rot_dim > 0 && rot_dim <= head_size &&
                   rot_dim % 2 == 0,
               "Invalid CacheBlend re-RoPE head geometry");
-  TORCH_CHECK(stream != nullptr, "CacheBlend re-RoPE stream is null");
-
   // The fused kernel dispatches K and cos/sin through the same template type.
   TORCH_CHECK(cache_scalar_type == key_scalar_type,
               "CacheBlend re-RoPE requires matching KV and cos/sin dtypes");
@@ -243,6 +241,21 @@ void rotary_embedding_k_fused_staged_on_stream(
               "re-RoPE head bytes must be 32-byte aligned");
   TORCH_CHECK((rot_dim / 2) * element_size % 32 == 0,
               "each re-RoPE cos/sin half must be 32-byte aligned");
+}
+
+void rotary_embedding_k_fused_staged_on_stream(
+    uintptr_t key, uintptr_t cos_sin_cache, int64_t *old_positions,
+    int64_t *new_positions, int64_t slot_tokens, int64_t num_layers,
+    int64_t head_size, int64_t head_stride, int64_t num_kv_heads,
+    int64_t rot_dim, int key_scalar_type, int cache_scalar_type, bool is_neox,
+    void *stream) {
+  (void)cache_scalar_type;
+  TORCH_CHECK(key != 0 && old_positions != nullptr && new_positions != nullptr,
+              "CacheBlend re-RoPE pointers must be non-null");
+  TORCH_CHECK(stream != nullptr, "CacheBlend re-RoPE stream is null");
+  const auto scalar_type = static_cast<at::ScalarType>(key_scalar_type);
+  uint64_t tiling_key = 0;
+  GetDtypeInfoFromScalarType(scalar_type, tiling_key);
   TilingParams params;
   params.headSize = static_cast<uint64_t>(head_size);
   params.rotaryDim = static_cast<uint64_t>(rot_dim);
@@ -257,11 +270,10 @@ void rotary_embedding_k_fused_staged_on_stream(
 
   auto *key_ptr = reinterpret_cast<uint8_t *>(key);
   kvcache_ops::rotary_embedding_kernel_dispatch(
-      params.coreNumUse, stream,
-      reinterpret_cast<uint8_t *>(old_positions),
-      reinterpret_cast<uint8_t *>(new_positions),
-      key_ptr, reinterpret_cast<uint8_t *>(cos_sin_cache), key_ptr,
-      params.numTokens, params.numHeads, params.headSize, params.rotaryDim,
+      params.coreNumUse, stream, reinterpret_cast<uint8_t *>(old_positions),
+      reinterpret_cast<uint8_t *>(new_positions), key_ptr,
+      reinterpret_cast<uint8_t *>(cos_sin_cache), key_ptr, params.numTokens,
+      params.numHeads, params.headSize, params.rotaryDim,
       params.kLeadingDimension, params.isNeoxStyle, params.frontCore,
       params.tailCore, params.numTokensFrontCoreEachLoop,
       params.numTokensTailCoreEachLoop, params.numTokensEachFrontCore,

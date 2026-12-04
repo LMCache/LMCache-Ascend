@@ -3,21 +3,21 @@
 
 # Standard
 from dataclasses import dataclass
-import json
 from typing import Any
+import json
 
 # Third Party
-from lmcache.integration.vllm.mp_blend_client import (
-    BlendCoverageTask,
-    LMCacheMPSelectiveConnector,
-)
 from lmcache.utils import init_logger
 from lmcache.v1.common.token_codec import unpack_token_ids
+from vllm.distributed import get_tp_group
 import torch
 
 # First Party
+from lmcache_ascend.integration.vllm.mp_blend_client import (
+    BlendCoverageTask,
+    LMCacheMPSelectiveConnector,
+)
 from lmcache_ascend.v1.blend.mp_selective import SelectiveConfig, selective_prefill
-from vllm.distributed import get_tp_group
 
 logger = init_logger(__name__)
 
@@ -38,7 +38,7 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
     """Complete loaded coverage with model-specific selective computation.
 
     Uses the standard vLLM scheduler and forward context. Requires synchronous,
-    eager execution, one request, no APC/LoRA, and ND KV storage.
+    eager execution, one request, no APC/LoRA, and ACL_FORMAT_ND KV storage.
     DeepSeek native Ascend quantization is opt-in for accuracy reference runs.
     DeepSeek and Qwen3 can merge the terminal suffix into selective prefill.
     """
@@ -68,11 +68,8 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
             "lmcache.mp.blend_merge_tail",
             get_config("lmcache.mp.blend_merge_mla_tail", False),
         )
-        if self.merge_tail and (
-            cfg.parallel_config.worker_cls not in _MERGED_WORKERS
-            or cfg.scheduler_config.async_scheduling
-        ):
-            raise ValueError("Tail merge requires the synchronous merged blend worker")
+        if self.merge_tail and cfg.parallel_config.worker_cls not in _MERGED_WORKERS:
+            raise ValueError("Tail merge requires the merged blend worker")
         self.selective_config = SelectiveConfig(
             ratio=float(get_config("lmcache.mp.blend_recompute_ratio", 0.15)),
             check_layer=get_config("lmcache.mp.blend_check_layer", 1),
@@ -122,12 +119,15 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
         self, model: Any, *args: Any, **kwargs: Any
     ) -> torch.Tensor | None:
         """Supply a native eager context sized to each selective layer call."""
+        # Standard
         from contextlib import contextmanager
 
+        # Third Party
+        from vllm.forward_context import get_forward_context
         from vllm_ascend.ascend_forward_context import set_ascend_forward_context
 
+        # First Party
         from lmcache_ascend.v1.blend.mla_selective import mla_selective_prefill
-        from vllm.forward_context import get_forward_context
 
         @contextmanager
         def layer_context(count: int, index: int):
@@ -150,13 +150,14 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
         """Declare the MLA rotation window; never rotate latent content."""
         if not self.mla_reference:
             return super()._register_blend_rope()
+        # Third Party
         from lmcache.v1.platform import resolve_kv_wrapper_factory
-
         from vllm.forward_context import get_forward_context
 
         model = get_forward_context().model_instance
         attn = model.model.layers[0].self_attn
         rope = attn.rotary_emb
+        # First Party
         from lmcache_ascend.v1.blend.mla_selective import (
             relocation_rope_cache,
             uses_ascend_mla_rope,

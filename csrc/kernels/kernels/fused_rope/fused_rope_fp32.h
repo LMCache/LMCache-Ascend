@@ -302,7 +302,8 @@ template <typename T>
 __aicore__ inline void FusedRopeFP32<T>::Compute(uint64_t index,
                                                  uint64_t loopN) {
   kSize = this->numHeads * this->headSize;
-  uint64_t offset = index * this->numTokensEachLoopCurrentCore * this->kLeadingDimension;
+  uint64_t offset =
+      index * this->numTokensEachLoopCurrentCore * this->kLeadingDimension;
   uint32_t dstShape[2] = {static_cast<uint32_t>(this->numHeadsMax),
                           static_cast<uint32_t>(this->rotaryDim)};
   uint32_t dstShape4Negone[2] = {
@@ -387,7 +388,8 @@ __aicore__ inline void FusedRopeFP32<T>::Compute(uint64_t index,
   DataCopy(keyGM[offset], outLocal,
            {static_cast<uint16_t>(loopN),
             static_cast<uint16_t>(this->numHeads * headBlockLen), 0,
-            static_cast<uint16_t>((this->kLeadingDimension - kSize) / ELE_NUM_FP32)});
+            static_cast<uint16_t>((this->kLeadingDimension - kSize) /
+                                  ELE_NUM_FP32)});
   PipeBarrier<PIPE_ALL>();
 
   inQueueCosSinCache.FreeTensor(inCosSin);

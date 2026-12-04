@@ -211,7 +211,7 @@ def test_sparse_prefill_keeps_misses_and_preserves_unselected_cached_kv():
         [(3, 8)],
         SelectiveConfig(0.2),
     )
-    # 5 hits * 0.2 = 1 hit refreshed; the other 4 hits remain bit-identical in layers 1 and 2.
+    # Refresh one of five hits. The other four stay bit-identical in layers 1 and 2.
     for i in [1, 2]:
         for actual, old in zip(caches[str(i)], before[str(i)], strict=True):
             assert torch.isfinite(actual.view(10, 2, 8)[slots]).all()
@@ -307,11 +307,11 @@ def test_tp_load_failure_computes_coverage_before_tail(
 ):
     """One failed rank forces even successful ranks to recompute all coverage."""
     # Third Party
-    from lmcache.integration.vllm.mp_blend_client import BlendCoverageTask
     from lmcache.v1.common.custom_types import CBMatchResult, IPCCacheServerKey
 
     # First Party
     from lmcache_ascend.integration.vllm import mp_selective_blend as module
+    from lmcache_ascend.integration.vllm.mp_blend_client import BlendCoverageTask
 
     model, caches, tokens, table, slots, fresh = setup_model()
     connector = object.__new__(module.MPSelectiveBlendConnector)

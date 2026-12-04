@@ -439,7 +439,8 @@ __aicore__ inline void FusedRopeFP16<T>::Compute(uint64_t index,
   DataCopy(keyGM[offsetK], outQueAfterCastLocal,
            {static_cast<uint16_t>(loopN),
             static_cast<uint16_t>(this->numHeads * headBlockLen / 2), 0,
-            static_cast<uint16_t>((this->kLeadingDimension - kSize) / ELE_NUM_FP16)});
+            static_cast<uint16_t>((this->kLeadingDimension - kSize) /
+                                  ELE_NUM_FP16)});
   PipeBarrier<PIPE_ALL>();
 
   inQQueBeforeCast.FreeTensor(inQQueBeforeCastLocal);
