@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Use completed selective hidden states in the Ascend V1 runner."""
 
+# Standard
 from functools import wraps
 
+# Third Party
 from vllm.forward_context import get_forward_context
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 from vllm_ascend.worker.worker import NPUWorker

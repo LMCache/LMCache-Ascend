@@ -190,7 +190,6 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
             self._blend_rope_registered = False
             self._blend_rope_wrapper = None
             self._blend_scatter_succeeded: set[str] = set()
-            self._blend_scatter_failed: set[str] = set()
 
     def create_lmcache_mp_scheduler_adapter(
         self, **adapter_kwargs: Any
@@ -325,7 +324,6 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
             scatter_ok = not task.matches or req_id in self._blend_scatter_succeeded
             self.complete_blend(task, prefix_ok and scatter_ok, forward_context)
             self._blend_scatter_succeeded.discard(req_id)
-            self._blend_scatter_failed.discard(req_id)
 
     def complete_blend(
         self, task: BlendCoverageTask, loaded: bool, forward_context: Any
@@ -409,8 +407,6 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
                 events.wait_event(events.import_event(done_handle, device), stream)
             if scatter_ran:
                 self._blend_scatter_succeeded.add(key.request_id)
-            else:
-                self._blend_scatter_failed.add(key.request_id)
 
     def _register_blend_rope(self) -> None:
         model = get_forward_context().model_instance
@@ -423,7 +419,7 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
             None,
         )
         if rope is None:
-            raise RuntimeError("Qwen3 RoPE cache is unavailable for CacheBlend")
+            raise RuntimeError("RoPE cache is unavailable for CacheBlend")
         cache = rope.cos_sin_cache
         wrapper = resolve_kv_wrapper_factory(cache.device.type)(cache)
         self.worker_adapter.req_client.cb_register_rope(

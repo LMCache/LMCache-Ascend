@@ -22,8 +22,8 @@ from lmcache_ascend.v1.blend.mp_selective import SelectiveConfig, selective_pref
 logger = init_logger(__name__)
 
 _MERGED_WORKERS = {
-    "lmcache_ascend.integration.vllm.merged_mla_worker.MergedMLABlendWorker",
-    "lmcache_ascend.integration.vllm.merged_mla_worker.MergedBlendWorker",
+    "lmcache_ascend.integration.vllm.merged_blend_worker.MergedMLABlendWorker",
+    "lmcache_ascend.integration.vllm.merged_blend_worker.MergedBlendWorker",
 }
 
 

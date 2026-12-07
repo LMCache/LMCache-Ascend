@@ -112,7 +112,6 @@ def test_selective_load_completion_orders_tail_or_aborts(
     connector._blend_rpc_timeout = 1
     connector._blend_rope_registered = True
     connector._blend_scatter_succeeded = set()
-    connector._blend_scatter_failed = set()
     connector.complete_blend = lambda task, loaded, context: calls.append(
         ("complete", loaded)
     )

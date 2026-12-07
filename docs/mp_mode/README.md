@@ -19,7 +19,7 @@ mandatory uncached positions.
 
 To avoid a second full-model forward for the uncached suffix, enable
 `lmcache.mp.blend_merge_tail=true` together with `MergedBlendWorker`
-(`lmcache_ascend.integration.vllm.merged_mla_worker.MergedBlendWorker`).
+(`lmcache_ascend.integration.vllm.merged_blend_worker.MergedBlendWorker`).
 
 Document precomputation must avoid recursively blending earlier documents.
 With the accompanying LMCache connector support, pass request-level
