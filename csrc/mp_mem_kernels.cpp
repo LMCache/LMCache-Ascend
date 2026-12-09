@@ -715,17 +715,16 @@ void execute_object_group_transfer(
 
 namespace {
 
-kvcache_ops::TokenKVTransferLayout
-prepare_token_transfer_layout(EngineKVFormat format, int32_t num_layers,
-                              int32_t slot_tokens, int64_t hidden_elems,
-                              int32_t element_size, int64_t page_buffer_size,
-                              int32_t block_size, int64_t block_stride_elems,
-                              int64_t mla_latent_bytes) {
+kvcache_ops::TokenKVTransferLayout prepare_token_transfer_layout(
+    EngineKVFormat format, int32_t num_layers, int32_t slot_tokens,
+    int64_t hidden_elems, int32_t element_size, int64_t page_buffer_size,
+    int32_t block_size, int64_t block_stride_elems, int64_t mla_latent_bytes) {
   const bool fmt2 = format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS;
   const bool mla = format == EngineKVFormat::NL_X_NP_X_NB_BS_ONE_HS;
-  TORCH_CHECK(fmt2 || mla || format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS,
-              "token KV transfer supports formats 2, 16 and declared MLA 17, got ",
-              static_cast<int>(format));
+  TORCH_CHECK(
+      fmt2 || mla || format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS,
+      "token KV transfer supports formats 2, 16 and declared MLA 17, got ",
+      static_cast<int>(format));
   TORCH_CHECK(num_layers > 0 && slot_tokens > 0 && hidden_elems > 0 &&
                   page_buffer_size > 0 && block_size > 0,
               "token KV transfer dimensions must be positive");
@@ -750,19 +749,17 @@ prepare_token_transfer_layout(EngineKVFormat format, int32_t num_layers,
                         static_cast<int64_t>(block_size) * mla_latent_bytes,
                 "MLA token transfer requires tight, unpadded cache planes");
     return {num_layers, slot_tokens, block_size, page_buffer_size,
-            row_bytes, 0, false, mla_latent_bytes};
+            row_bytes,  0,           false,      mla_latent_bytes};
   }
-  TORCH_CHECK(mla_latent_bytes == 0,
-              "MLA plane widths require format 17");
+  TORCH_CHECK(mla_latent_bytes == 0, "MLA plane widths require format 17");
   const int64_t tight_stride =
       static_cast<int64_t>(fmt2 ? 2 : 1) * block_size * row_bytes;
-  const int64_t stride = block_stride_elems > 0
-                             ? block_stride_elems * element_size
-                             : tight_stride;
+  const int64_t stride =
+      block_stride_elems > 0 ? block_stride_elems * element_size : tight_stride;
   TORCH_CHECK(stride >= tight_stride && stride % 32 == 0,
               "token KV transfer block stride is too small or unaligned");
   return {num_layers, slot_tokens, block_size, page_buffer_size,
-          row_bytes,  stride,      fmt2, 0};
+          row_bytes,  stride,      fmt2,       0};
 }
 
 } // namespace

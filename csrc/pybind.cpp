@@ -79,13 +79,15 @@ PageBufferShapeDesc as_ascend_shape_desc(const py::object &obj) {
   const auto slots = obj.attr("plane_slot_bytes").cast<std::vector<int64_t>>();
   const auto strides =
       obj.attr("plane_block_stride_bytes").cast<std::vector<int64_t>>();
-  if (desc.num_planes < 0 || desc.num_planes > static_cast<int32_t>(kMaxPlanes) ||
+  if (desc.num_planes < 0 ||
+      desc.num_planes > static_cast<int32_t>(kMaxPlanes) ||
       slots.size() != static_cast<size_t>(desc.num_planes) ||
       strides.size() != slots.size()) {
     throw py::value_error("inconsistent plane geometry in PageBufferShapeDesc");
   }
   plane_array_set(desc.plane_slot_bytes, slots, "plane_slot_bytes");
-  plane_array_set(desc.plane_block_stride_bytes, strides, "plane_block_stride_bytes");
+  plane_array_set(desc.plane_block_stride_bytes, strides,
+                  "plane_block_stride_bytes");
   return desc;
 }
 } // namespace
@@ -426,17 +428,15 @@ PYBIND11_MODULE(c_ops, m) {
           }
           step.ropes.reserve(r1 - r0);
           for (int64_t j = r0; j < r1; ++j) {
-            step.ropes.push_back(
-                CBRopeVar{static_cast<int>(rp[j * 4]),
-                          static_cast<int>(rp[j * 4 + 1]),
-                          rp[j * 4 + 2], rp[j * 4 + 3]});
+            step.ropes.push_back(CBRopeVar{static_cast<int>(rp[j * 4]),
+                                           static_cast<int>(rp[j * 4 + 1]),
+                                           rp[j * 4 + 2], rp[j * 4 + 3]});
           }
           step.scatters.reserve(c1 - c0);
           for (int64_t j = c0; j < c1; ++j) {
             step.scatters.push_back(CBScatterVar{
-                static_cast<int>(sc[j * 4]),
-                static_cast<int>(sc[j * 4 + 1]), sc[j * 4 + 2],
-                static_cast<int>(sc[j * 4 + 3])});
+                static_cast<int>(sc[j * 4]), static_cast<int>(sc[j * 4 + 1]),
+                sc[j * 4 + 2], static_cast<int>(sc[j * 4 + 3])});
           }
           steps.push_back(std::move(step));
           s0 = s1;
