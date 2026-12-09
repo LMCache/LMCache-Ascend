@@ -55,3 +55,40 @@ should report `full_recompute_fallback: false`.
 
 For the A, B, D15, and D0 comparisons, see the
 [MP MuSiQue benchmark](../../benchmark/v1/rag/README.md#ascend-mp-cacheblend-musique).
+
+### CPU affinity for TTFT measurements
+
+In our DeepSeek V3.1 TP16 experiments, some CPU cores handled thousands of
+Ascend submission-queue interrupts (`sq_send_trigger_irq`) per second. When a
+vLLM worker's main thread shares one of these cores, interrupt handling can
+delay its next NPU submission. If one rank submits a tensor-parallel
+`all_reduce` late, the other ranks must wait for it. This can increase the
+time to first token (TTFT) even when the model and inputs stay the same.
+
+For the reference runs, we kept each worker's main thread on its original
+NUMA node and excluded interrupt-heavy cores from its allowed CPU list.
+Once per second, the benchmark harness checked the IRQ routes and counters.
+It excluded any core that was the sole target of an SQ IRQ, plus any core
+handling at least 100 SQ interrupts per second in total. Neither the MuSiQue benchmark
+[`benchmark/v1/rag/mp_cacheblend.py`](../../benchmark/v1/rag/mp_cacheblend.py)
+nor the single-NPU example
+[`examples/blending/mp_cacheblend.py`](../../examples/blending/mp_cacheblend.py)
+applies this extra binding automatically.
+
+To check placement during warmup, take a worker PID from the vLLM log and
+run these commands where that PID and the host IRQ counters are visible:
+
+```bash
+read -rp "vLLM TP worker PID: " worker_pid
+taskset -pc "$worker_pid"
+lscpu -e=CPU,NODE
+grep -E 'CPU0|sq_send_trigger_irq' /proc/interrupts
+```
+
+Sample the counters twice, one second apart, to see which CPU columns are
+active. For each rank, choose CPUs from its original, job-allowed NUMA-local
+mask that avoid the busy IRQs. Apply the list with
+`taskset -pc "$cpu_list" "$worker_pid"`, then read it back with
+`taskset -pc "$worker_pid"`. Repeat the check during the run if IRQ routes
+change. Use the same placement policy for A, B, D15 and D0 when comparing
+TTFT, and record the masks with the results.
