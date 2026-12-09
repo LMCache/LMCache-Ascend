@@ -220,20 +220,33 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
         return metadata
 
     def complete_blend(
-        self, task: BlendCoverageTask, loaded: bool, forward_context: Any
+        self,
+        task: BlendCoverageTask,
+        loaded: bool,
+        forward_context: Any,
+        *,
+        aborted: bool = False,
     ) -> None:
         """Agree on load success, then compute every outstanding position.
 
         A confirmed failure on any TP rank discards all hits for this step.
-        Successful ranks have already waited for their writes before entering
-        this collective, so full recomputation cannot race a late scatter.
+        A transport/timeout exception on any rank participates in the collective
+        with aborted=True so peers do not hang, and all ranks abort without
+        recomputing over potentially racing late writes.
         """
         group = get_tp_group()
         first_cache = next(iter(self.selective_caches.values()))[0]
-        local_success = torch.tensor(
-            [int(loaded)], device=first_cache.device, dtype=torch.int32
+        state = torch.tensor(
+            [int(loaded and not aborted), int(aborted)],
+            device=first_cache.device,
+            dtype=torch.int32,
         )
-        success_count = int(group.all_reduce(local_success).item())
+        reduced = group.all_reduce(state)
+        success_count, abort_count = reduced.tolist()
+        if abort_count > 0:
+            if aborted:
+                return
+            raise RuntimeError("TP peer aborted CacheBlend load")
         all_loaded = success_count == group.world_size
         ready = task.computed_prefix_tokens
         if all_loaded:

@@ -47,7 +47,9 @@ class MPBlendSchedulerAdapter(LMCacheMPSchedulerAdapter):
         super().__init__(*args, **kwargs)
         if len(self.req_clients) != 1:
             raise ValueError("MP CacheBlend requires one MP server")
-        self._blend_client = next(iter(self.req_clients.values()))
+        self._blend_server_url, self._blend_client = next(
+            iter(self.req_clients.items())
+        )
         cfg = kwargs.get("extra_config") or {}
         self._blend_timeout = float(
             cfg.get("lmcache.mp.mq_timeout", ExtraConfigDefault.mq_timeout.default)
@@ -59,6 +61,9 @@ class MPBlendSchedulerAdapter(LMCacheMPSchedulerAdapter):
                 MessagingFuture[CBUnifiedLookupResult | None],
                 float,
             ],
+        ] = {}
+        self._blend_draining: dict[
+            str, tuple[MessagingFuture[CBUnifiedLookupResult | None], float]
         ] = {}
         self._blend_resolved: dict[
             str, tuple[IPCCacheServerKey, CBUnifiedLookupResult]
@@ -114,7 +119,7 @@ class MPBlendSchedulerAdapter(LMCacheMPSchedulerAdapter):
         key, future, deadline = pending
         if time.monotonic() >= deadline:
             logger.warning("CacheBlend lookup timed out for %s", request_id)
-            self._blend_pending.pop(request_id)
+            self._retire_blend_pending(request_id)
             return 0
         if not future.query():
             return None
@@ -142,14 +147,36 @@ class MPBlendSchedulerAdapter(LMCacheMPSchedulerAdapter):
         """Return the finished lookup, including non-prefix ranges."""
         return self._blend_resolved.get(request_id)
 
+    def _retire_blend_pending(self, request_id: str) -> None:
+        pending = self._blend_pending.pop(request_id, None)
+        if pending is not None:
+            _, future, deadline = pending
+            if not future.query():
+                self._blend_draining[request_id] = (future, deadline)
+
     def cleanup_lookup_result(self, request_id: str) -> None:
-        self._blend_pending.pop(request_id, None)
+        self._retire_blend_pending(request_id)
         self._blend_resolved.pop(request_id, None)
 
-    def discard_blend_lookup(self, request_id: str) -> None:
-        """Forget one request's completed lookup after its session ends."""
-        self._blend_pending.pop(request_id, None)
+    def end_session(self, request_id: str) -> None:
+        if not self.is_healthy:
+            self._blend_pending.pop(request_id, None)
+            self._blend_draining.pop(request_id, None)
+            self._blend_resolved.pop(request_id, None)
+            return
+        self._retire_blend_pending(request_id)
         self._blend_resolved.pop(request_id, None)
+        draining = self._blend_draining.pop(request_id, None)
+        if draining is not None:
+            future, deadline = draining
+            if not future.wait(timeout=max(0.0, deadline - time.monotonic())):
+                logger.warning(
+                    "Timed out draining CacheBlend lookup for %s before end_session",
+                    request_id,
+                )
+                self._mark_lookup_timed_out(self._blend_server_url)
+                return
+        super().end_session(request_id)
 
 
 @dataclass
@@ -212,7 +239,7 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
         if count is None:
             return count, asynchronous
         lookup = self.scheduler_adapter.get_blend_lookup(request.request_id)
-        if lookup is None or self._skip_request_load(request):
+        if lookup is None:
             return count, asynchronous
         key, result = lookup
         prefix = result.prefix_coverage_tokens
@@ -245,14 +272,27 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
     def update_state_after_alloc(
         self, request: Any, blocks: Any, num_external_tokens: int
     ) -> None:
-        """Bind the load spec to allocated blocks, retaining true hit accounting."""
+        """Bind the load spec to allocated blocks, clamping if vLLM reduced tokens."""
         task = self._coverage_plans.get(request.request_id)
         if task is not None:
-            if num_external_tokens != task.coverage_end - task.computed_prefix_tokens:
-                raise ValueError(
-                    "allocated external tokens disagree with blend coverage"
+            expected = task.coverage_end - task.computed_prefix_tokens
+            if num_external_tokens != expected:
+                logger.warning(
+                    "Clamping blend coverage for %s from %d to %d external tokens",
+                    request.request_id,
+                    expected,
+                    num_external_tokens,
                 )
-            task.block_ids = [list(ids) for ids in blocks.get_block_ids()]
+                if num_external_tokens <= 0 or num_external_tokens > expected:
+                    self._coverage_plans.pop(request.request_id, None)
+                    task = None
+                else:
+                    allowed_end = task.computed_prefix_tokens + num_external_tokens
+                    task.coverage_end = allowed_end
+                    task.prefix_hit_tokens = min(task.prefix_hit_tokens, allowed_end)
+                    task.matches = [m for m in task.matches if m.cur_ed <= allowed_end]
+            if task is not None:
+                task.block_ids = [list(ids) for ids in blocks.get_block_ids()]
         # The base tracker controls actual prefix RETRIEVE ranges, lookup
         # locks and STORE watermarks.
         super().update_state_after_alloc(request, blocks, num_external_tokens)
@@ -277,11 +317,10 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, LMCacheMPConnectorMetadata):
             raise TypeError("expected MP connector metadata")
-        # Selective loads bypass the base start_load_kv, but get_finished
-        # still needs the scheduler's delayed-free IDs on store-only steps.
-        self._delay_free_req_ids.update(metadata.delay_free_req_ids)
         if not metadata.blend_scatter_tasks:
+            super().start_load_kv(forward_context, **kwargs)
             return
+        self._delay_free_req_ids.update(metadata.delay_free_req_ids)
         device = torch.device("npu", torch_dev.current_device())
         stream = torch_dev.current_stream(device)
         events = get_event_ipc_backend(device)
@@ -295,38 +334,54 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
                 raise TypeError("selective connector requires a coverage task")
             req_id = task.key.request_id
             prefix_ok = True
-            if task.prefix_hit_tokens > task.computed_prefix_tokens:
-                entry = retrieves[req_id]
-                op = entry.op
-                before = events.create_event(device)
-                events.record_event(before, stream)
-                key = replace(
-                    task.key,
-                    worker_id=self.worker_adapter.worker_id,
-                    start=op.start,
-                    end=op.end,
-                )
-                prefix_ok = (
-                    self.worker_adapter.req_client.retrieve(
-                        key,
-                        self.worker_adapter.instance_id,
-                        [op.flat_block_ids],
-                        events.export_event(before, device),
-                        max(
-                            op.skip_first_n_tokens,
-                            task.computed_prefix_tokens - op.start,
-                        ),
+            load_exc: Exception | None = None
+            try:
+                if task.prefix_hit_tokens > task.computed_prefix_tokens:
+                    entry = retrieves[req_id]
+                    op = entry.op
+                    before = events.create_event(device)
+                    events.record_event(before, stream)
+                    key = replace(
+                        task.key,
+                        worker_id=self.worker_adapter.worker_id,
+                        start=op.start,
+                        end=op.end,
                     )
-                    .to_device_future(device=device, event_backend=events)
-                    .wait_on_stream(stream, timeout=self._blend_rpc_timeout)
-                )
-            self._scatter_blend_tasks([task])
+                    prefix_ok = (
+                        self.worker_adapter.req_client.retrieve(
+                            key,
+                            self.worker_adapter.instance_id,
+                            [op.flat_block_ids],
+                            events.export_event(before, device),
+                            max(
+                                op.skip_first_n_tokens,
+                                task.computed_prefix_tokens - op.start,
+                            ),
+                        )
+                        .to_device_future(device=device, event_backend=events)
+                        .wait_on_stream(stream, timeout=self._blend_rpc_timeout)
+                    )
+                self._scatter_blend_tasks([task])
+            except Exception as exc:
+                load_exc = exc
             scatter_ok = not task.matches or req_id in self._blend_scatter_succeeded
-            self.complete_blend(task, prefix_ok and scatter_ok, forward_context)
-            self._blend_scatter_succeeded.discard(req_id)
+            try:
+                if load_exc is not None:
+                    self.complete_blend(task, False, forward_context, aborted=True)
+                else:
+                    self.complete_blend(task, prefix_ok and scatter_ok, forward_context)
+            finally:
+                self._blend_scatter_succeeded.discard(req_id)
+            if load_exc is not None:
+                raise load_exc
 
     def complete_blend(
-        self, task: BlendCoverageTask, loaded: bool, forward_context: Any
+        self,
+        task: BlendCoverageTask,
+        loaded: bool,
+        forward_context: Any,
+        *,
+        aborted: bool = False,
     ) -> None:
         """Finish coverage, including TP-consistent full recompute on load failure.
 
@@ -341,7 +396,6 @@ class LMCacheMPSelectiveConnector(LMCacheMPConnector):
     ) -> tuple[bool, dict[str, Any] | None]:
         """Discard unconsumed coverage and let the base connector end the session."""
         self._coverage_plans.pop(request.request_id, None)
-        self.scheduler_adapter.discard_blend_lookup(request.request_id)
         return super().request_finished(request, block_ids)
 
     def unregister_kv_caches(self) -> None:
