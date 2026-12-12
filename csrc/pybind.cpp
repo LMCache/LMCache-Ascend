@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cachegen_kernels.h"
+#include "cb_retrieve_plan.h"
 #include "completion_recorder.h"
 #include "dcmi_management.h"
 #include "event_recorder.h"
@@ -12,6 +13,7 @@
 #include "pos_kernels.h"
 #include <cstdint>
 #include <iostream>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
@@ -56,6 +58,37 @@ void plane_array_set(int64_t *arr, const std::vector<int64_t> &v,
   for (size_t i = 0; i < kMaxPlanes; ++i) {
     arr[i] = i < v.size() ? v[i] : 0;
   }
+}
+
+// Upstream constructs lmcache_native.PageBufferShapeDesc. Its C++ object
+// has no Ascend engine-offset array, even when all public geometry matches.
+PageBufferShapeDesc as_ascend_shape_desc(const py::object &obj) {
+  if (py::isinstance<PageBufferShapeDesc>(obj)) {
+    return obj.cast<PageBufferShapeDesc>();
+  }
+  PageBufferShapeDesc desc{};
+  desc.kv_size = obj.attr("kv_size").cast<int>();
+  desc.nl = obj.attr("nl").cast<int>();
+  desc.nb = obj.attr("nb").cast<int>();
+  desc.bs = obj.attr("bs").cast<int>();
+  desc.nh = obj.attr("nh").cast<int>();
+  desc.hs = obj.attr("hs").cast<int>();
+  desc.element_size = obj.attr("element_size").cast<int>();
+  desc.block_stride_elems = obj.attr("block_stride_elems").cast<int>();
+  desc.num_planes = obj.attr("num_planes").cast<int32_t>();
+  const auto slots = obj.attr("plane_slot_bytes").cast<std::vector<int64_t>>();
+  const auto strides =
+      obj.attr("plane_block_stride_bytes").cast<std::vector<int64_t>>();
+  if (desc.num_planes < 0 ||
+      desc.num_planes > static_cast<int32_t>(kMaxPlanes) ||
+      slots.size() != static_cast<size_t>(desc.num_planes) ||
+      strides.size() != slots.size()) {
+    throw py::value_error("inconsistent plane geometry in PageBufferShapeDesc");
+  }
+  plane_array_set(desc.plane_slot_bytes, slots, "plane_slot_bytes");
+  plane_array_set(desc.plane_block_stride_bytes, strides,
+                  "plane_block_stride_bytes");
+  return desc;
 }
 } // namespace
 
@@ -169,12 +202,8 @@ PYBIND11_MODULE(c_ops, m) {
   // Match upstream lmcache_native / CUDA pybind: tests and connectors use
   // GPUKVFormat as an alias of EngineKVFormat.
   m.attr("GPUKVFormat") = m.attr("EngineKVFormat");
-  // Upstream's make_page_buffer_shape_desc builds lmcache_native's descriptor
-  // and hands it to the kernels' by-value parameters; pybind11 accepts it by
-  // C++ type name, so this struct must stay byte-identical to upstream's
-  // (see mp_mem_kernels.h). Kernels take it by value, same as CUDA +
-  // lmcache_native. dynamic_attr keeps torch dtype for the Python torch_ops
-  // fallback.
+  // Preserve the backend-owned constructor for existing callers. dynamic_attr
+  // keeps torch dtype for the Python torch_ops fallback.
   py::class_<PageBufferShapeDesc>(m, "PageBufferShapeDesc", py::module_local(),
                                   py::dynamic_attr())
       .def(py::init<>())
@@ -210,13 +239,14 @@ PYBIND11_MODULE(c_ops, m) {
       [](const torch::Tensor &paged_buffer_ptrs_tensor,
          std::vector<int64_t> lmcache_objects_ptrs,
          const torch::Tensor &block_ids, const torch::Device &device,
-         const py::object &direction, PageBufferShapeDesc shape_desc,
+         const py::object &direction, const py::object &shape_desc,
          int lmcache_chunk_size, const py::object &engine_kv_format,
          int skip_prefix_n_blocks) {
         const auto dir =
             static_cast<TransferDirection>(py::int_(direction).cast<int>());
         const auto fmt =
             static_cast<EngineKVFormat>(py::int_(engine_kv_format).cast<int>());
+        const auto desc = as_ascend_shape_desc(shape_desc);
         // Direct launch path: release the GIL while the transfer drains
         // torch_npu's ACL task queue (getCurrentNPUStream().stream()) and
         // enqueues kernels + memcpys. A c10::Error from TORCH_CHECK
@@ -225,7 +255,7 @@ PYBIND11_MODULE(c_ops, m) {
         py::gil_scoped_release release;
         multi_layer_block_kv_transfer(
             paged_buffer_ptrs_tensor, std::move(lmcache_objects_ptrs),
-            block_ids, device, dir, shape_desc, lmcache_chunk_size, fmt,
+            block_ids, device, dir, desc, lmcache_chunk_size, fmt,
             skip_prefix_n_blocks);
       },
       py::arg("paged_buffer_ptrs_tensor"), py::arg("lmcache_objects_ptrs"),
@@ -258,13 +288,13 @@ PYBIND11_MODULE(c_ops, m) {
   py::class_<KernelGroupSpec>(m, "KernelGroupSpec", py::module_local())
       .def(py::init([](uintptr_t paged_buffer_ptrs,
                        std::vector<int64_t> lmcache_objects_ptrs,
-                       PageBufferShapeDesc shape_desc, int lmcache_chunk_size,
+                       const py::object &shape_desc, int lmcache_chunk_size,
                        int engine_kv_format, uintptr_t block_ids_base,
                        int64_t block_ids_capacity) {
              return KernelGroupSpec{
                  paged_buffer_ptrs,
                  std::move(lmcache_objects_ptrs),
-                 std::move(shape_desc),
+                 as_ascend_shape_desc(shape_desc),
                  lmcache_chunk_size,
                  static_cast<EngineKVFormat>(engine_kv_format),
                  block_ids_base,
@@ -291,6 +321,137 @@ PYBIND11_MODULE(c_ops, m) {
       // queue (getCurrentNPUStream().stream()), so the GIL can be released
       // for the whole enqueue.
       py::call_guard<py::gil_scoped_release>());
+
+  // Field-for-field ABI match with LMCache's CUDA CacheBlend planner. Only
+  // slot_mapping_* changes between requests; all other fields describe the
+  // registered paged cache and its temporary slots.
+  py::class_<CBGroupSpec>(m, "CBGroupSpec", py::module_local())
+      .def(
+          py::init(
+              [](uintptr_t paged_kv_ptrs, std::vector<int64_t> temp_buffer_ptrs,
+                 int num_layers, int slot_tokens, int hidden_elems,
+                 int element_size, int engine_kv_format, int page_buffer_size,
+                 int block_size, int head_size, uintptr_t slot_mapping_base,
+                 int64_t slot_mapping_capacity, uintptr_t cos_sin_cache,
+                 int rot_dim, int rope_num_kv_heads, int64_t rope_head_stride,
+                 int key_scalar_type, bool is_neox, int64_t rope_base_offset,
+                 int64_t block_stride_elems, int cache_scalar_type) {
+                return CBGroupSpec{
+                    paged_kv_ptrs,
+                    std::move(temp_buffer_ptrs),
+                    num_layers,
+                    slot_tokens,
+                    hidden_elems,
+                    element_size,
+                    static_cast<EngineKVFormat>(engine_kv_format),
+                    page_buffer_size,
+                    block_size,
+                    head_size,
+                    block_stride_elems,
+                    slot_mapping_base,
+                    slot_mapping_capacity,
+                    cos_sin_cache,
+                    rot_dim,
+                    rope_num_kv_heads,
+                    rope_head_stride,
+                    key_scalar_type,
+                    cache_scalar_type < 0 ? key_scalar_type : cache_scalar_type,
+                    is_neox,
+                    rope_base_offset};
+              }),
+          py::arg("paged_kv_ptrs"), py::arg("temp_buffer_ptrs"),
+          py::arg("num_layers"), py::arg("slot_tokens"),
+          py::arg("hidden_elems"), py::arg("element_size"),
+          py::arg("engine_kv_format"), py::arg("page_buffer_size"),
+          py::arg("block_size"), py::arg("head_size"),
+          py::arg("slot_mapping_base"), py::arg("slot_mapping_capacity"),
+          py::arg("cos_sin_cache"), py::arg("rot_dim"),
+          py::arg("rope_num_kv_heads"), py::arg("rope_head_stride"),
+          py::arg("key_scalar_type"), py::arg("is_neox"),
+          py::arg("rope_base_offset") = 0, py::arg("block_stride_elems") = 0,
+          py::arg("cache_scalar_type") = -1)
+      .def_readwrite("slot_mapping_base", &CBGroupSpec::slot_mapping_base)
+      .def_readwrite("slot_mapping_capacity",
+                     &CBGroupSpec::slot_mapping_capacity);
+
+  // Flat int64 tables avoid constructing several Python objects per chunk:
+  // staging/scatters/ropes have four columns and step_offsets contains the
+  // cumulative exclusive row end for those three tables at every step.
+  m.def(
+      "execute_cb_retrieve_plan_flat",
+      [](const torch::Device &device, size_t host_buffer_alignment,
+         const std::vector<CBGroupSpec> &group_specs,
+         py::array_t<int64_t, py::array::c_style | py::array::forcecast>
+             staging,
+         py::array_t<int64_t, py::array::c_style | py::array::forcecast> ropes,
+         py::array_t<int64_t, py::array::c_style | py::array::forcecast>
+             scatters,
+         py::array_t<int64_t, py::array::c_style | py::array::forcecast>
+             step_offsets) {
+        TORCH_CHECK(staging.ndim() == 2 && staging.shape(1) == 4,
+                    "staging table must be [n, 4]");
+        TORCH_CHECK(ropes.ndim() == 2 && ropes.shape(1) == 4,
+                    "ropes table must be [n, 4]");
+        TORCH_CHECK(scatters.ndim() == 2 && scatters.shape(1) == 4,
+                    "scatters table must be [n, 4]");
+        TORCH_CHECK(step_offsets.ndim() == 2 && step_offsets.shape(1) == 3,
+                    "step_offsets table must be [n_steps, 3]");
+
+        const int64_t *st = staging.data();
+        const int64_t *rp = ropes.data();
+        const int64_t *sc = scatters.data();
+        const int64_t *so = step_offsets.data();
+        const int64_t n_steps = step_offsets.shape(0);
+
+        std::vector<CBRetrieveStep> steps;
+        steps.reserve(n_steps);
+        int64_t s0 = 0;
+        int64_t r0 = 0;
+        int64_t c0 = 0;
+        for (int64_t i = 0; i < n_steps; ++i) {
+          const int64_t s1 = so[i * 3];
+          const int64_t r1 = so[i * 3 + 1];
+          const int64_t c1 = so[i * 3 + 2];
+          TORCH_CHECK(s1 >= s0 && s1 <= staging.shape(0) && r1 >= r0 &&
+                          r1 <= ropes.shape(0) && c1 >= c0 &&
+                          c1 <= scatters.shape(0),
+                      "step_offsets not monotone or out of range at step ", i);
+
+          CBRetrieveStep step;
+          step.staging.reserve(s1 - s0);
+          for (int64_t j = s0; j < s1; ++j) {
+            step.staging.push_back(
+                StagingCopy{static_cast<uintptr_t>(st[j * 4]),
+                            static_cast<uintptr_t>(st[j * 4 + 1]),
+                            static_cast<size_t>(st[j * 4 + 2]),
+                            static_cast<size_t>(st[j * 4 + 3])});
+          }
+          step.ropes.reserve(r1 - r0);
+          for (int64_t j = r0; j < r1; ++j) {
+            step.ropes.push_back(CBRopeVar{static_cast<int>(rp[j * 4]),
+                                           static_cast<int>(rp[j * 4 + 1]),
+                                           rp[j * 4 + 2], rp[j * 4 + 3]});
+          }
+          step.scatters.reserve(c1 - c0);
+          for (int64_t j = c0; j < c1; ++j) {
+            step.scatters.push_back(CBScatterVar{
+                static_cast<int>(sc[j * 4]), static_cast<int>(sc[j * 4 + 1]),
+                sc[j * 4 + 2], static_cast<int>(sc[j * 4 + 3])});
+          }
+          steps.push_back(std::move(step));
+          s0 = s1;
+          r0 = r1;
+          c0 = c1;
+        }
+        {
+          py::gil_scoped_release release;
+          execute_cb_retrieve_plan(device, host_buffer_alignment, group_specs,
+                                   steps);
+        }
+      },
+      py::arg("device"), py::arg("host_buffer_alignment"),
+      py::arg("group_specs"), py::arg("staging"), py::arg("ropes"),
+      py::arg("scatters"), py::arg("step_offsets"));
   m.def("lmcache_memcpy_async", &lmcache_memcpy_async,
         py::call_guard<py::gil_scoped_release>());
 }

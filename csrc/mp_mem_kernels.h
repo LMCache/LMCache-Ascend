@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <acl/acl.h>
 #include <cstdint>
 #include <torch/extension.h>
 #include <torch/torch.h>
@@ -39,15 +40,11 @@ enum class EngineKVFormat : int {
   NL_X_NP_X_NB_BS_ONE_HS = 17,
 };
 
-// Compile-time shape descriptor, field-for-field aligned with upstream
-// PageBufferShapeDesc in LMCache csrc/kv_transfer_plan_types.h.
+// Ascend-owned descriptor. Import shared geometry by field at the Python
+// boundary; the per-plane engine offsets below are private to this backend.
 // block_stride_elems honours engine-side dim-0 padding when > 0, else
 // falls back to the tight bs * nh * hs stride.
-//
-// Must stay byte-identical to upstream's struct, trailing fields included:
-// upstream's make_page_buffer_shape_desc hands this module its own
-// lmcache_native instance (pybind11 accepts it by C++ type name), and the
-// by-value copy at the module boundary would read past a smaller object.
+namespace lmcache_ascend {
 struct PageBufferShapeDesc {
   int kv_size;
   int nl;
@@ -84,6 +81,9 @@ struct PageBufferShapeDesc {
   }
 };
 
+} // namespace lmcache_ascend
+using lmcache_ascend::PageBufferShapeDesc;
+
 // Object-group transfer plan types (upstream mp_mem_kernels.cuh:80-116).
 struct StagingCopy {
   uintptr_t dest;
@@ -105,6 +105,7 @@ struct BatchStep {
   std::vector<LaunchVar> launches;
 };
 
+namespace lmcache_ascend {
 struct KernelGroupSpec {
   uintptr_t paged_buffer_ptrs;
   std::vector<int64_t> lmcache_objects_ptrs;
@@ -114,6 +115,9 @@ struct KernelGroupSpec {
   uintptr_t block_ids_base;
   int64_t block_ids_capacity;
 };
+
+} // namespace lmcache_ascend
+using lmcache_ascend::KernelGroupSpec;
 
 // Plan executor: enqueues every staging copy and kernel launch described by
 // batch_steps within a single GIL release (configured at the pybind layer).
@@ -142,3 +146,24 @@ void lmcache_memcpy_async(uintptr_t dest, uintptr_t src, size_t nbytes,
                           TransferDirection direction,
                           size_t host_buffer_offset,
                           size_t host_buffer_alignments);
+
+// Same copy primitive for native plan executors that already resolved the
+// caller's current stream. Keeping every operation on this stream preserves
+// staging -> kernel ordering without another torch_npu queue hand-off.
+void lmcache_memcpy_async_on_stream(uintptr_t dest, uintptr_t src,
+                                    size_t nbytes, TransferDirection direction,
+                                    size_t host_buffer_offset,
+                                    size_t host_buffer_alignments,
+                                    aclrtStream stream);
+
+// Native token-level MP transfer, one launch for all layers. Unlike block
+// transfer this accepts arbitrary int64 slot mappings and partial chunks.
+// Uses the caller's resolved stream; it does not drain torch_npu or
+// synchronize.
+void multi_layer_token_kv_transfer_on_stream(
+    uintptr_t paged_kv_ptrs, uintptr_t lmc_buffer, uintptr_t slot_mapping,
+    int32_t num_tokens, TransferDirection direction, EngineKVFormat format,
+    int32_t num_layers, int32_t slot_tokens, int64_t hidden_elems,
+    int32_t element_size, int64_t page_buffer_size, int32_t block_size,
+    int64_t block_stride_elems, uint32_t aiv_num, aclrtStream stream,
+    int64_t mla_latent_bytes = 0);

@@ -17,9 +17,24 @@ void rotary_embedding_kernel_dispatch(
     uint64_t loopTimeEachTailCore, uint64_t numTokensFrontCoreLastLoop,
     uint64_t numTokensTailCoreLastLoop, uint64_t tilingKey);
 
-}
+} // namespace kvcache_ops
 
 void rotary_embedding_k_fused(torch::Tensor &oldPositions,
                               torch::Tensor &newPositions, torch::Tensor &key,
                               int64_t headSize, torch::Tensor &cosSinCache,
                               bool isNeox);
+
+// Validate group-level CacheBlend re-RoPE geometry, dtype and alignment once.
+void validate_rope_staged_group(uintptr_t cos_sin_cache, int64_t head_size,
+                                int64_t head_stride, int64_t num_kv_heads,
+                                int64_t rot_dim, int key_scalar_type,
+                                int cache_scalar_type);
+
+// Re-RoPE staged K in place using two rows of the plan's position tensor.
+// The caller validates group geometry once and prepares both rows on stream.
+void rotary_embedding_k_fused_staged_on_stream(
+    uintptr_t key, uintptr_t cos_sin_cache, int64_t *old_positions,
+    int64_t *new_positions, int64_t slot_tokens, int64_t num_layers,
+    int64_t head_size, int64_t head_stride, int64_t num_kv_heads,
+    int64_t rot_dim, int key_scalar_type, int cache_scalar_type, bool is_neox,
+    void *stream);
