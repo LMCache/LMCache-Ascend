@@ -7,7 +7,8 @@ This document has moved to the upstream LMCache documentation:
 The source lives at `docs/source/platform/devices/npu/mp_mode.rst` in the
 [LMCache repository](https://github.com/LMCache/LMCache).
 
-In-process (non-MP) documentation in this repository is unchanged.
+In-process (non-MP) documentation in this repository is unchanged. Note that
+the formal implementation of CacheBlend is on the `dsv4_support_045` branch.
 
 ## Experimental selective blend (Qwen3 & DeepSeek V3 MLA)
 

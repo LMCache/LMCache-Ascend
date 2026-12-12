@@ -186,11 +186,14 @@ class BlendCoverageTask(BlendScatterTask):
     computed_prefix_tokens was ready before this schedule. prefix_hit_tokens
     becomes ready only after prefix retrieval succeeds. coverage_end includes
     holes the selective executor must compute before the tail can run.
+    tail_tokens is non-zero when a terminal suffix is merged into the same
+    selective prefill step.
     """
 
     computed_prefix_tokens: int
     prefix_hit_tokens: int
     coverage_end: int
+    tail_tokens: int = 0
 
 
 class LMCacheMPSelectiveConnector(LMCacheMPConnector):

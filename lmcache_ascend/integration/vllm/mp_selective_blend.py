@@ -2,7 +2,7 @@
 """Qwen3 and experimental DeepSeek MLA selective blending before tail forward."""
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 import json
 
@@ -25,13 +25,6 @@ _MERGED_WORKERS = {
     "lmcache_ascend.integration.vllm.merged_blend_worker.MergedMLABlendWorker",
     "lmcache_ascend.integration.vllm.merged_blend_worker.MergedBlendWorker",
 }
-
-
-@dataclass
-class MergedCoverageTask(BlendCoverageTask):
-    """Coverage with a terminal suffix scheduled in the same engine step."""
-
-    tail_tokens: int
 
 
 class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
@@ -208,14 +201,8 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
                 if tail > 0 and task.coverage_end + tail == len(
                     unpack_token_ids(task.key.token_bytes)
                 ):
-                    metadata.blend_scatter_tasks[index] = MergedCoverageTask(
-                        key=task.key,
-                        matches=task.matches,
-                        block_ids=task.block_ids,
-                        computed_prefix_tokens=task.computed_prefix_tokens,
-                        prefix_hit_tokens=task.prefix_hit_tokens,
-                        coverage_end=task.coverage_end,
-                        tail_tokens=tail,
+                    metadata.blend_scatter_tasks[index] = replace(
+                        task, tail_tokens=tail
                     )
         return metadata
 
@@ -256,11 +243,7 @@ class MPSelectiveBlendConnector(LMCacheMPSelectiveConnector):
             executor = (
                 self.run_mla_reference if self.mla_reference else selective_prefill
             )
-            tail = (
-                task.tail_tokens
-                if all_loaded and isinstance(task, MergedCoverageTask)
-                else 0
-            )
+            tail = task.tail_tokens if all_loaded else 0
             tail_hidden = executor(
                 forward_context.model_instance,
                 self.selective_caches,

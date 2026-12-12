@@ -321,7 +321,7 @@ def test_tp_load_failure_computes_coverage_before_tail(
     connector.worker_adapter = SimpleNamespace(worker_id=0)
     group = SimpleNamespace(
         world_size=2,
-        all_reduce=lambda value: torch.tensor([success_count]),
+        all_reduce=lambda value: torch.tensor([success_count, 0]),
         broadcast=lambda value: value,
     )
     monkeypatch.setattr(module, "get_tp_group", lambda: group)
@@ -335,11 +335,7 @@ def test_tp_load_failure_computes_coverage_before_tail(
         2,
         coverage,
     )
-    task = (
-        module.MergedCoverageTask(*args, tail_tokens=tail)
-        if tail
-        else BlendCoverageTask(*args)
-    )
+    task = BlendCoverageTask(*args, tail_tokens=tail)
     context = SimpleNamespace(model_instance=model)
     connector.complete_blend(task, loaded, context)
     assert not hasattr(context, "lmcache_merged_tail_hidden_states")
