@@ -1256,6 +1256,17 @@ def test_object_group_plan_matches_direct_launches(direction_d2h: bool) -> None:
             _build("fused_kv", device, padded=True, nl=2, nb=4, bs=4),
         ),
     ]
+    # The production factory returns lmcache_native's shared descriptor.
+    # Exercise both bindings with it, alongside the backend-owned cases above.
+    mla_pair = (
+        _build("mla_bf16_bs128", device, nl=2, nb=4),
+        _build("mla_bf16_bs128", device, nl=2, nb=4),
+    )
+    for spec in mla_pair:
+        spec["desc"] = _factory_shape_desc(
+            spec["layers"], spec["fmt"], nl=2, nb=4, bs=spec["bs"]
+        )
+    pairs.append(mla_pair)
     direction = D2H if direction_d2h else H2D
     ids = torch.tensor([0], dtype=torch.int64, device=device)
     objs: list[tuple[torch.Tensor, torch.Tensor]] = []
