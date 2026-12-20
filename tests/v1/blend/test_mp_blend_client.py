@@ -86,7 +86,7 @@ def test_selective_load_completion_orders_tail_or_aborts(
     from lmcache.v1.common.errors import LMCacheTimeoutError
 
     # First Party
-    from lmcache_ascend.integration.vllm import mp_blend_client as module
+    from lmcache_ascend.integration.vllm import mp_selective_blend as module
 
     calls = []
     events = SimpleNamespace(
@@ -104,7 +104,7 @@ def test_selective_load_completion_orders_tail_or_aborts(
     client = SimpleNamespace(
         retrieve=lambda *args: future, cb_retrieve_pre_computed=lambda *args: future
     )
-    connector = object.__new__(module.LMCacheMPSelectiveConnector)
+    connector = object.__new__(module.MPSelectiveBlendConnector)
     connector.worker_adapter = SimpleNamespace(
         req_client=client, worker_id=0, instance_id=1
     )
@@ -162,11 +162,11 @@ def test_selective_load_completion_orders_tail_or_aborts(
 
 def test_selective_worker_reports_delayed_free_after_store_only_step() -> None:
     # First Party
-    from lmcache_ascend.integration.vllm.mp_blend_client import (
-        LMCacheMPSelectiveConnector,
+    from lmcache_ascend.integration.vllm.mp_selective_blend import (
+        MPSelectiveBlendConnector,
     )
 
-    connector = object.__new__(LMCacheMPSelectiveConnector)
+    connector = object.__new__(MPSelectiveBlendConnector)
     connector._can_store = True
     connector.lazy_offload = False
     connector._delay_free_req_ids = set()
@@ -193,11 +193,11 @@ def test_preempted_request_skips_blend_and_base_retrieve_fallback(
     from vllm.v1.request import RequestStatus
 
     # First Party
-    from lmcache_ascend.integration.vllm.mp_blend_client import (
-        LMCacheMPSelectiveConnector,
+    from lmcache_ascend.integration.vllm.mp_selective_blend import (
+        MPSelectiveBlendConnector,
     )
 
-    connector = object.__new__(LMCacheMPSelectiveConnector)
+    connector = object.__new__(MPSelectiveBlendConnector)
     connector._coverage_plans = {}
     connector.scheduler_adapter = SimpleNamespace(get_blend_lookup=lambda req_id: None)
     request = SimpleNamespace(
@@ -345,7 +345,6 @@ def test_tp_peer_does_not_hang_when_one_rank_load_raises(monkeypatch) -> None:
     import torch
 
     # First Party
-    from lmcache_ascend.integration.vllm import mp_blend_client as client_mod
     from lmcache_ascend.integration.vllm import mp_selective_blend as blend_mod
 
     barrier = threading.Barrier(2, timeout=5.0)
@@ -374,14 +373,14 @@ def test_tp_peer_does_not_hang_when_one_rank_load_raises(monkeypatch) -> None:
         wait_event=lambda event, stream: None,
     )
     monkeypatch.setattr(
-        client_mod,
+        blend_mod,
         "torch_dev",
         SimpleNamespace(
             current_device=lambda: 0, current_stream=lambda device: object()
         ),
     )
-    monkeypatch.setattr(client_mod, "get_event_ipc_backend", lambda device: events)
-    monkeypatch.setattr(client_mod.torch, "device", lambda *args: "cpu")
+    monkeypatch.setattr(blend_mod, "get_event_ipc_backend", lambda device: events)
+    monkeypatch.setattr(blend_mod.torch, "device", lambda *args: "cpu")
     monkeypatch.setattr(blend_mod, "get_tp_group", lambda: FakeTPGroup())
     monkeypatch.setattr(
         blend_mod,
@@ -412,7 +411,7 @@ def test_tp_peer_does_not_hang_when_one_rank_load_raises(monkeypatch) -> None:
         )
         meta = LMCacheMPConnectorMetadata()
         meta.blend_scatter_tasks = [
-            client_mod.BlendCoverageTask(key, [], [[1, 2, 3]], 0, 8, 8)
+            blend_mod.BlendCoverageTask(key, [], [[1, 2, 3]], 0, 8, 8)
         ]
         meta.requests = [
             LMCacheMPRequestMetadata(
@@ -458,9 +457,9 @@ def test_update_state_after_alloc_clamps_or_degrades_on_reduced_tokens(
     from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
 
     # First Party
-    from lmcache_ascend.integration.vllm.mp_blend_client import (
+    from lmcache_ascend.integration.vllm.mp_selective_blend import (
         BlendCoverageTask,
-        LMCacheMPSelectiveConnector,
+        MPSelectiveBlendConnector,
     )
 
     base_calls: list[tuple[str, int]] = []
@@ -470,7 +469,7 @@ def test_update_state_after_alloc_clamps_or_degrades_on_reduced_tokens(
         lambda self, req, blocks, n: base_calls.append((req.request_id, n)),
     )
 
-    connector = object.__new__(LMCacheMPSelectiveConnector)
+    connector = object.__new__(MPSelectiveBlendConnector)
     blocks = SimpleNamespace(get_block_ids=lambda: [[10, 11, 12]])
     key = IPCCacheServerKey.from_token_ids("qwen3", 1, None, range(24), request_id="r1")
     # Case 1: reduced from 16 external tokens to 10 (allowed_end = 4 + 10 = 14)

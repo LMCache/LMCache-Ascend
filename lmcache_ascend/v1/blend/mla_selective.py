@@ -17,6 +17,16 @@ from lmcache_ascend.v1.blend.selective_base import (
     select_positions,
 )
 
+_FULL_CAUSAL_MASKS: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_full_causal_mask(device: torch.device) -> torch.Tensor:
+    mask = _FULL_CAUSAL_MASKS.get(device)
+    if mask is None:
+        mask = torch.ones(2048, 2048, device=device, dtype=torch.bool).triu(1)
+        _FULL_CAUSAL_MASKS[device] = mask
+    return mask
+
 
 def _sparse_causal_mask(positions: torch.Tensor, length: int) -> torch.Tensor | None:
     if positions.numel() == length:
@@ -32,7 +42,7 @@ def mla_attention(attn, q, k, v, mask):
 
     full = q.shape[0] == k.shape[0]
     if full:
-        mask = torch.ones(2048, 2048, device=q.device, dtype=torch.bool).triu(1)
+        mask = _get_full_causal_mask(q.device)
     nope = attn.qk_nope_head_dim
     output, _ = torch_npu.npu_fused_infer_attention_score(
         q[..., :nope],
@@ -50,18 +60,50 @@ def mla_attention(attn, q, k, v, mask):
         antiquant_scale=None,
         block_table=None,
         block_size=0,
-        softmax_lse_flag=True,
+        softmax_lse_flag=False,
         actual_seq_lengths=[q.shape[0]],
         actual_seq_lengths_kv=[k.shape[0]],
     )
     return output
 
 
-def align_moe_context(context: Any, attention_name: str) -> None:
+def build_moe_layer_map(
+    all_moe_layers: Sequence[str] | None,
+    layer_prefixes: Sequence[str],
+) -> dict[str, int]:
+    """Map each layer name prefix to its index in vLLM's MoE registry in O(L)."""
+    if all_moe_layers is None:
+        return {}
+    prefix_set = set(layer_prefixes)
+    mapping: dict[str, int] = {}
+    for idx, name in enumerate(all_moe_layers):
+        prefix = ""
+        for part in name.split(".")[:-1]:
+            prefix += part + "."
+            if prefix in prefix_set:
+                if prefix in mapping:
+                    raise ValueError(
+                        "MLA reference requires one MoE registration per layer"
+                    )
+                mapping[prefix] = idx
+                break
+    return mapping
+
+
+def align_moe_context(
+    context: Any,
+    attention_name: str,
+    moe_layer_map: Mapping[str, int] | None = None,
+) -> None:
     """Select the actual layer in vLLM's ordered MoE custom-op registry."""
     if context.all_moe_layers is None:
         return
     prefix = attention_name.split(".self_attn.", 1)[0] + "."
+    if moe_layer_map is not None:
+        idx = moe_layer_map.get(prefix)
+        if idx is not None:
+            context.moe_layer_index = idx
+        return
     matches = [
         i for i, name in enumerate(context.all_moe_layers) if name.startswith(prefix)
     ]
@@ -77,14 +119,20 @@ def uses_ascend_mla_rope(rope: Any) -> bool:
 
 
 def rotate_positions(
-    tensor: torch.Tensor, positions: torch.Tensor, rope: Any
+    tensor: torch.Tensor,
+    positions: torch.Tensor,
+    rope: Any,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply Ascend native MLA interleave RoPE."""
     # Third Party
     import torch_npu
 
-    cos = rope.cos_cached[positions][:, None, None]
-    sin = rope.sin_cached[positions][:, None, None]
+    if cos is None:
+        cos = rope.cos_cached[positions][:, None, None]
+    if sin is None:
+        sin = rope.sin_cached[positions][:, None, None]
     return torch_npu.npu_interleave_rope(tensor.unsqueeze(2), cos, sin).squeeze(2)
 
 
@@ -99,8 +147,26 @@ def relocation_rope_cache(cache: torch.Tensor, dtype: torch.dtype) -> torch.Tens
     return torch.cat((cos / norm, sin / norm), -1).to(dtype).contiguous()
 
 
+def _make_mla_scratch(
+    count: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bs = 128
+    blocks = (count + bs - 1) // bs
+    ck = torch.empty((blocks, bs, 1, kv_lora_rank), dtype=dtype, device=device)
+    cr = torch.empty((blocks, bs, 1, qk_rope_head_dim), dtype=dtype, device=device)
+    scratch_slots = torch.arange(count, device=device)
+    return ck, cr, scratch_slots
+
+
 def project_mla(
-    attn: Any, hidden: torch.Tensor, positions: torch.Tensor
+    attn: Any,
+    hidden: torch.Tensor,
+    positions: torch.Tensor,
+    scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Use native quantized projections; return Q, normalized latent and K-rope."""
     # Third Party
@@ -113,16 +179,25 @@ def project_mla(
     query = attn.q_b_proj(attn.q_a_layernorm(query_low))[0].view(
         -1, attn.num_local_heads, attn.qk_head_dim
     )
-    count, bs = hidden.shape[0], 128
-    blocks = (count + bs - 1) // bs
-    ck = hidden.new_empty((blocks, bs, 1, attn.kv_lora_rank))
-    cr = hidden.new_empty((blocks, bs, 1, attn.qk_rope_head_dim))
+    count = hidden.shape[0]
+    if scratch is None:
+        ck, cr, scratch_slots = _make_mla_scratch(
+            count,
+            attn.kv_lora_rank,
+            attn.qk_rope_head_dim,
+            hidden.dtype,
+            hidden.device,
+        )
+    else:
+        ck, cr, scratch_slots = scratch
+    cos = attn.rotary_emb.cos_cached[positions][:, None, None]
+    sin = attn.rotary_emb.sin_cached[positions][:, None, None]
     _, _, key_rope, latent = torch_npu.npu_kv_rmsnorm_rope_cache(
         kv.reshape(count, 1, 1, -1),
         attn.kv_a_layernorm.weight,
-        attn.rotary_emb.cos_cached[positions][:, None, None],
-        attn.rotary_emb.sin_cached[positions][:, None, None],
-        torch.arange(count, device=hidden.device),
+        cos,
+        sin,
+        scratch_slots,
         cr,
         ck,
         epsilon=attn.kv_a_layernorm.variance_epsilon,
@@ -134,7 +209,9 @@ def project_mla(
     query_nope, query_rope = query.split(
         [attn.qk_nope_head_dim, attn.qk_rope_head_dim], -1
     )
-    query_rope = rotate_positions(query_rope, positions, attn.rotary_emb)
+    query_rope = rotate_positions(
+        query_rope, positions, attn.rotary_emb, cos=cos, sin=sin
+    )
     return torch.cat((query_nope, query_rope), -1), latent, key_rope[:, 0]
 
 
@@ -185,6 +262,14 @@ class MLASelectivePrefill(BaseSelectivePrefill):
         length = slots.shape[0]
         write_slots = slots[computed_prefix_tokens:]
         mask = _sparse_causal_mask(positions, length)
+        layer_prefixes = [
+            layer.self_attn.mla_attn.mla_attn.layer_name.split(".self_attn.", 1)[0]
+            + "."
+            for layer in layers
+        ]
+        moe_layer_map: dict[str, int] | None = None
+        scratch_key: tuple[int, int, int, torch.dtype] | None = None
+        scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         residual = None
         for index, (layer, (ck, cr)) in enumerate(
             zip(layers, layer_caches, strict=True)
@@ -197,8 +282,23 @@ class MLASelectivePrefill(BaseSelectivePrefill):
                 hidden = layer.input_layernorm(hidden)
             else:
                 hidden, residual = layer.input_layernorm(hidden, residual)
+            key = (
+                hidden.shape[0],
+                attn.kv_lora_rank,
+                attn.qk_rope_head_dim,
+                hidden.dtype,
+            )
+            if key != scratch_key:
+                scratch = _make_mla_scratch(
+                    hidden.shape[0],
+                    attn.kv_lora_rank,
+                    attn.qk_rope_head_dim,
+                    hidden.dtype,
+                    hidden.device,
+                )
+                scratch_key = key
             with self.layer_context(hidden.shape[0], index):
-                q, latent, rope = project_mla(attn, hidden, positions)
+                q, latent, rope = project_mla(attn, hidden, positions, scratch=scratch)
             if index == config.check_layer:
                 # Compare only valid hit rows; never expand uninitialized cache gaps.
                 local_hits = hits - computed_prefix_tokens
@@ -236,9 +336,12 @@ class MLASelectivePrefill(BaseSelectivePrefill):
             with self.layer_context(positions.numel(), index):
                 hidden = attn.o_proj(attended.flatten(1), is_prefill=True)[0]
                 hidden, residual = layer.post_attention_layernorm(hidden, residual)
-                align_moe_context(
-                    get_forward_context(), attn.mla_attn.mla_attn.layer_name
-                )
+                ctx = get_forward_context()
+                if moe_layer_map is None and ctx.all_moe_layers is not None:
+                    moe_layer_map = build_moe_layer_map(
+                        ctx.all_moe_layers, layer_prefixes
+                    )
+                align_moe_context(ctx, attn.mla_attn.mla_attn.layer_name, moe_layer_map)
                 hidden = layer.mlp(hidden)
         return hidden, residual
 

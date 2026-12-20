@@ -10,6 +10,7 @@ import torch
 # First Party
 from lmcache_ascend.v1.blend.mla_selective import (
     align_moe_context,
+    build_moe_layer_map,
     relocation_rope_cache,
 )
 
@@ -53,6 +54,14 @@ def test_native_moe_context_tracks_actual_layer_registration():
     assert context.moe_layer_index == 1
     align_moe_context(context, "model.layers.40.self_attn.attn")
     assert context.moe_layer_index == 2
+    moe_map = build_moe_layer_map(
+        context.all_moe_layers,
+        ["model.layers.3.", "model.layers.4.", "model.layers.40."],
+    )
+    align_moe_context(context, "model.layers.3.self_attn.attn", moe_map)
+    assert context.moe_layer_index == 0
+    align_moe_context(context, "model.layers.40.self_attn.attn", moe_map)
+    assert context.moe_layer_index == 2
     context.all_moe_layers = None
-    align_moe_context(context, "model.layers.4.self_attn.attn")
+    align_moe_context(context, "model.layers.4.self_attn.attn", moe_map)
     assert context.moe_layer_index == 2

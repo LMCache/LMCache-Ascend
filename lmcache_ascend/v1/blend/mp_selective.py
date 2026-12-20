@@ -22,6 +22,7 @@ __all__ = [
     "Qwen3SelectivePrefill",
     "SelectiveConfig",
     "TensorOp",
+    "build_causal_mask",
     "identity",
     "npu_causal_attention",
     "npu_kv_transfer",
@@ -30,19 +31,29 @@ __all__ = [
 ]
 
 
+def build_causal_mask(positions: torch.Tensor, key_len: int) -> torch.Tensor:
+    """Build a (1, 1, Q, K) bool mask blocking keys after each query position."""
+    key_positions = torch.arange(key_len, device=positions.device)
+    return (key_positions[None, :] > positions[:, None])[None, None]
+
+
 def npu_causal_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     positions: torch.Tensor,
     scale: float,
+    atten_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run Ascend fused GQA with absolute-position causal masking."""
     # Third Party
     import torch_npu
 
-    key_positions = torch.arange(k.shape[0], device=q.device)
-    blocked = (key_positions[None, :] > positions[:, None])[None, None]
+    blocked = (
+        atten_mask
+        if atten_mask is not None
+        else build_causal_mask(positions, k.shape[0])
+    )
     result, _ = torch_npu.npu_fused_infer_attention_score(
         query=q.contiguous().unsqueeze(0),
         key=k.contiguous().unsqueeze(0),
@@ -110,6 +121,10 @@ class Qwen3SelectivePrefill(BaseSelectivePrefill):
             device=first_k.device,
         )
         full_k, full_v = kv_buffer.unbind(0)
+        key_len = slots.shape[0]
+        atten_mask = (
+            build_causal_mask(positions, key_len) if config.check_layer > 0 else None
+        )
         residual = None
         for index, (layer, (ck, cv)) in enumerate(
             zip(layers, layer_caches, strict=True)
@@ -145,6 +160,7 @@ class Qwen3SelectivePrefill(BaseSelectivePrefill):
                     broadcast,
                 )
                 positions = local_selected + computed_prefix_tokens
+                atten_mask = build_causal_mask(positions, key_len)
                 write_slots = torch.full_like(slots, -1)
                 write_slots[positions] = slots[positions]
                 q, k, v, residual = (
@@ -166,6 +182,7 @@ class Qwen3SelectivePrefill(BaseSelectivePrefill):
                 full_v.reshape(-1, attn.num_kv_heads, attn.head_dim),
                 positions,
                 attn.scaling,
+                atten_mask=atten_mask,
             )
             hidden, _ = attn.o_proj(attended.reshape(-1, attn.q_size))
             hidden, residual = layer.post_attention_layernorm(hidden, residual)

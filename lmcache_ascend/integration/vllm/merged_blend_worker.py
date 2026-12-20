@@ -34,6 +34,3 @@ class MergedBlendWorker(NPUWorker):
             return hidden
 
         runner._model_forward = forward
-
-
-MergedMLABlendWorker = MergedBlendWorker

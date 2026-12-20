@@ -20,8 +20,10 @@ from lmcache_ascend.v1.blend.mp_selective import (
 )
 
 
-def attention(q, k, v, positions, scale):
+def attention(q, k, v, positions, scale, atten_mask=None):
     allowed = torch.arange(k.shape[0])[None, :] <= positions[:, None]
+    if atten_mask is not None:
+        torch.testing.assert_close(~atten_mask[0, 0], allowed)
     return F.scaled_dot_product_attention(
         q.transpose(0, 1)[None],
         k.transpose(0, 1)[None],
@@ -311,7 +313,7 @@ def test_tp_load_failure_computes_coverage_before_tail(
 
     # First Party
     from lmcache_ascend.integration.vllm import mp_selective_blend as module
-    from lmcache_ascend.integration.vllm.mp_blend_client import BlendCoverageTask
+    from lmcache_ascend.integration.vllm.mp_selective_blend import BlendCoverageTask
 
     model, caches, tokens, table, slots, fresh = setup_model()
     connector = object.__new__(module.MPSelectiveBlendConnector)
@@ -349,3 +351,108 @@ def test_tp_load_failure_computes_coverage_before_tail(
                 atol=1e-6,
                 rtol=1e-5,
             )
+
+
+def test_validate_config_collects_all_violations() -> None:
+    """_validate_config aggregates all unsupported flags into one ValueError."""
+    # First Party
+    from lmcache_ascend.integration.vllm.mp_selective_blend import (
+        MPSelectiveBlendConnector,
+    )
+
+    def make_cfg(
+        *,
+        model_type: str = "qwen3",
+        enforce_eager: bool = True,
+        enable_prefix_caching: bool = False,
+        max_num_seqs: int = 1,
+        lora_config: object | None = None,
+        speculative_config: object | None = None,
+        quantization: str | None = None,
+        dtype: str = "torch.bfloat16",
+        cache_dtype: str = "auto",
+        pp: int = 1,
+        dp: int = 1,
+        ep: bool = False,
+        worker_cls: str = "worker",
+        extra: dict | None = None,
+    ) -> SimpleNamespace:
+        extra_cfg = extra or {}
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                enforce_eager=enforce_eager,
+                hf_config=SimpleNamespace(model_type=model_type),
+                quantization=quantization,
+                dtype=dtype,
+            ),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=enable_prefix_caching,
+                cache_dtype=cache_dtype,
+            ),
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=max_num_seqs, async_scheduling=False
+            ),
+            lora_config=lora_config,
+            speculative_config=speculative_config,
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=pp,
+                data_parallel_size=dp,
+                enable_expert_parallel=ep,
+                use_sequence_parallel_moe=False,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                worker_cls=worker_cls,
+            ),
+            kv_transfer_config=SimpleNamespace(
+                get_from_extra_config=lambda key, default=None: extra_cfg.get(
+                    key, default
+                )
+            ),
+        )
+
+    connector = object.__new__(MPSelectiveBlendConnector)
+    connector.mla_reference = False
+    connector.merge_tail = False
+    connector._validate_config(make_cfg(), None)
+
+    bad_qwen = make_cfg(
+        enforce_eager=False,
+        enable_prefix_caching=True,
+        lora_config=object(),
+        quantization="awq",
+        cache_dtype="fp8",
+    )
+    with pytest.raises(ValueError) as exc_info:
+        connector._validate_config(bad_qwen, None)
+    msg = str(exc_info.value)
+    for expected in (
+        "graph mode",
+        "prefix caching",
+        "LoRA",
+        "quantization",
+        "FP8 KV cache",
+    ):
+        assert expected in msg
+
+    connector.mla_reference = True
+    connector._validate_config(
+        make_cfg(
+            model_type="deepseek_v3",
+            quantization="ascend",
+            extra={"lmcache.mp.mla_accuracy_reference": True},
+        ),
+        None,
+    )
+
+    bad_mla = make_cfg(
+        model_type="deepseek_v3",
+        dtype="torch.float16",
+        ep=True,
+        cache_dtype="fp8",
+    )
+    with pytest.raises(ValueError) as mla_exc:
+        connector._validate_config(bad_mla, None)
+    mla_msg = str(mla_exc.value)
+    for expected in ("DeepSeek MLA", "dtype", "SP/EP/CP", "cache_dtype"):
+        assert expected in mla_msg
+    assert "FP8 KV cache" not in mla_msg

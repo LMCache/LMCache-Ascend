@@ -5,7 +5,7 @@
 Run from the repository root in the Ascend vLLM environment described in the
 [MP guide](../../../docs/mp_mode/README.md#run-a-non-prefix-hit-on-one-npu).
 Use the CacheBlend authors' [MuSiQue input file][musique-data] and the existing RAG
-scoring helpers. Install their `rouge-score` dependency if it is missing.
+scoring helpers.
 
 | Arm | vLLM configuration | LMCache server |
 |---|---|---|
@@ -23,6 +23,15 @@ lmcache server --transport zmq --host 127.0.0.1 --port 25661 --http-port 25662 \
     --eviction-policy LRU
 ```
 
+**Editable parameters:** `lmcache.mp.blend_recompute_ratio` (default `0.15`)
+and `lmcache.mp.blend_check_layer` (default `1`) are configurable on the
+vLLM connector side via `kv_connector_extra_config`. In `mp_cacheblend.py`,
+`D15` and `D0` set
+`lmcache.mp.blend_recompute_ratio` to `0.15` and `0.0` while keeping the
+default check layer `1`; see
+[Configuration parameters](../../../docs/mp_mode/README.md#configuration-parameters)
+for editing these values.
+
 Run the appropriate benchmark command for each arm. Use the same model, dataset,
 TP and question limit for all four runs.
 
@@ -34,7 +43,6 @@ second and adjusted worker main-thread affinity when needed. See the
 when comparing your TTFT with those results.
 
 ```bash
-python -m pip install rouge-score
 export VLLM_WORKER_MULTIPROC_METHOD=spawn ACLNN_CACHE_LIMIT=100000
 export HCCL_OP_EXPANSION_MODE=AIV
 model=/path/to/Qwen3-8B

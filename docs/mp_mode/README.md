@@ -27,6 +27,39 @@ With the accompanying LMCache connector support, pass request-level
 `kv_transfer_params={"lmcache.skip_load": true}` during precomputation to
 bypass cache lookup and compute fresh KV while retaining normal cache stores.
 
+### Configuration parameters
+
+Selective blending parameters are configured on the **vLLM client side** inside
+`--kv-transfer-config` (`kv_connector_extra_config`), not on `lmcache server`:
+
+| Parameter (`kv_connector_extra_config`) | Default | Description |
+|---|---|---|
+| `lmcache.mp.blend_recompute_ratio` | `0.15` | Fraction of non-prefix cached tokens selected for recomputation after the check layer (`0.0` skips selective recomputation on hits). |
+| `lmcache.mp.blend_check_layer` | `1` | Transformer layer index used to compute K deviation for token selection. |
+| `lmcache.mp.blend_merge_tail` | `false` | Merge the uncached prompt suffix into selective prefill (requires `MergedBlendWorker`). |
+| `lmcache.mp.mla_accuracy_reference` | `false` | Opt-in flag required for DeepSeek V3 MLA selective blending. |
+
+Example `kv_connector_extra_config` snippet when launching `vllm serve` (or
+passing `KVTransferConfig` in Python):
+
+```json
+{
+  "kv_connector": "MPSelectiveBlendConnector",
+  "kv_connector_module_path": "lmcache_ascend.integration.vllm.mp_selective_blend",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "lmcache.mp.blend_recompute_ratio": 0.15,
+    "lmcache.mp.blend_check_layer": 1
+  }
+}
+```
+
+On the **LMCache server side**, pass CLI flags such as `--engine-type blend`,
+`--chunk-size`, `--l1-size-gb`, and `--eviction-policy` when starting
+`lmcache server`. Changing `lmcache.mp.blend_recompute_ratio` or
+`lmcache.mp.blend_check_layer` only requires updating the vLLM connector
+configuration.
+
 ### Run a non-prefix hit on one NPU
 
 Install the matching LMCache and LMCache-Ascend builds with MP CacheBlend support

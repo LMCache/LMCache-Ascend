@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Legacy in-process CacheBlend hole-mode benchmark (not MP mode).
+
+The formal in-process CacheBlend implementation lives on the `dsv4_support_045`
+branch. For MP-mode CacheBlend benchmarking on `main`, use
+`benchmark/v1/rag/mp_cacheblend.py` (see `benchmark/v1/rag/README.md`).
+"""
+
 # Standard
 from dataclasses import asdict
 from typing import Any, Iterable, Optional
