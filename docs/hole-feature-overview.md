@@ -1,5 +1,11 @@
 # Hole Feature: Maintainer Overview
 
+> [!WARNING]
+> **Legacy (in-process mode only) — not MP mode.** This document describes the
+> legacy in-process CacheBlend hole-mode implementation. The formal in-process
+> CacheBlend implementation is maintained on the `dsv4_support_045` branch.
+> For MP-mode CacheBlend on `main`, see [`docs/mp_mode/README.md`](mp_mode/README.md).
+
 ## 1. What this feature does
 
 Standard CacheBlend assumes the reusable portion of a request is a contiguous cached prefix. Once the first cache miss is encountered, the remainder of the prompt is treated as uncached and recomputed. Hole-mode extends that model to handle non-contiguous reuse: prompts where the cached prefix has one or more gaps ("holes") but later segments are still reusable.
