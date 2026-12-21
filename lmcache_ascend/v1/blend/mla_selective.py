@@ -320,6 +320,8 @@ class MLASelectivePrefill(BaseSelectivePrefill):
                     fresh, cached, local_hits, config.ratio, reduce_scores, broadcast
                 )
                 positions = chosen + computed_prefix_tokens
+                if positions.numel() == 0:
+                    break
                 write_slots = slots[positions]
                 mask = _sparse_causal_mask(positions, length)
                 q, latent, rope, residual = (

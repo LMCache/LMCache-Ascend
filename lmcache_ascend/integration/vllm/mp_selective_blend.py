@@ -282,6 +282,7 @@ class MPSelectiveBlendConnector(LMCacheMPConnector):
         self, request: Any, blocks: Any, num_external_tokens: int
     ) -> None:
         """Bind the load spec to allocated blocks, clamping if vLLM reduced tokens."""
+        base_external_tokens = num_external_tokens
         task = self._coverage_plans.get(request.request_id)
         if task is not None:
             expected = task.coverage_end - task.computed_prefix_tokens
@@ -295,16 +296,21 @@ class MPSelectiveBlendConnector(LMCacheMPConnector):
                 if num_external_tokens <= 0 or num_external_tokens > expected:
                     self._coverage_plans.pop(request.request_id, None)
                     task = None
+                    base_external_tokens = 0
                 else:
                     allowed_end = task.computed_prefix_tokens + num_external_tokens
                     task.coverage_end = allowed_end
-                    task.prefix_hit_tokens = min(task.prefix_hit_tokens, allowed_end)
+                    if allowed_end < task.prefix_hit_tokens:
+                        # Base prefix RETRIEVE cannot be shortened below the
+                        # server prefix hit; cancel it and recompute locally.
+                        task.prefix_hit_tokens = task.computed_prefix_tokens
+                        base_external_tokens = 0
                     task.matches = [m for m in task.matches if m.cur_ed <= allowed_end]
             if task is not None:
                 task.block_ids = [list(ids) for ids in blocks.get_block_ids()]
         # The base tracker controls actual prefix RETRIEVE ranges, lookup
         # locks and STORE watermarks.
-        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        super().update_state_after_alloc(request, blocks, base_external_tokens)
 
     def build_connector_meta(self, scheduler_output: Any) -> LMCacheMPConnectorMetadata:
         """Attach allocated specs to tail forwards without changing the schedule."""

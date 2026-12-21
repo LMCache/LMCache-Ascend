@@ -504,4 +504,24 @@ def test_update_state_after_alloc_clamps_or_degrades_on_reduced_tokens(
     )
     connector.update_state_after_alloc(SimpleNamespace(request_id="r2"), blocks, 0)
     assert "r2" not in connector._coverage_plans
-    assert base_calls == [("r1", 10), ("r2", 0)]
+
+    # Case 3: reduced below prefix_hit_tokens -> cancel base prefix RETRIEVE and
+    # keep clamped coverage_end so complete_blend recomputes [4, 8) locally.
+    key3 = IPCCacheServerKey.from_token_ids(
+        "qwen3", 1, None, range(24), request_id="r3"
+    )
+    connector._coverage_plans["r3"] = BlendCoverageTask(
+        key3,
+        [_match(12, 16)],
+        [],
+        computed_prefix_tokens=4,
+        prefix_hit_tokens=12,
+        coverage_end=20,
+    )
+    connector.update_state_after_alloc(SimpleNamespace(request_id="r3"), blocks, 4)
+    clamped3 = connector._coverage_plans["r3"]
+    assert clamped3.coverage_end == 8
+    assert clamped3.prefix_hit_tokens == 4
+    assert clamped3.matches == []
+    assert clamped3.block_ids == [[10, 11, 12]]
+    assert base_calls == [("r1", 10), ("r2", 0), ("r3", 0)]

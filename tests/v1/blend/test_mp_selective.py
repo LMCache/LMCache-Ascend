@@ -456,3 +456,33 @@ def test_validate_config_collects_all_violations() -> None:
     for expected in ("DeepSeek MLA", "dtype", "SP/EP/CP", "cache_dtype"):
         assert expected in mla_msg
     assert "FP8 KV cache" not in mla_msg
+
+
+def test_selective_prefill_ratio_zero_all_hits_stops_at_check_layer(
+    monkeypatch,
+) -> None:
+    """ratio=0 with 100% hits and no tail exits instead of running 0-query attention."""
+    model, caches, tokens, table, slots, fresh = setup_model()
+    for i in range(3):
+        for dst, value in zip(
+            caches[str(i)], (fresh.layers[i].keys, fresh.layers[i].values), strict=True
+        ):
+            dst.view(10, 2, 8)[slots] = value[0].transpose(0, 1)
+    attn_calls: list[int] = []
+
+    def tracking_attention(q, k, v, positions, scale, atten_mask=None):
+        attn_calls.append(q.shape[0])
+        assert q.shape[0] > 0
+        return attention(q, k, v, positions, scale, atten_mask=atten_mask)
+
+    monkeypatch.setattr(mp_selective, "npu_causal_attention", tracking_attention)
+    out = selective_prefill(
+        model,
+        caches,
+        tokens,
+        table,
+        [(0, len(tokens))],
+        SelectiveConfig(ratio=0.0, check_layer=1),
+    )
+    assert out is None
+    assert attn_calls == [len(tokens)]

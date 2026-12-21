@@ -160,6 +160,8 @@ class Qwen3SelectivePrefill(BaseSelectivePrefill):
                     broadcast,
                 )
                 positions = local_selected + computed_prefix_tokens
+                if positions.numel() == 0:
+                    break
                 atten_mask = build_causal_mask(positions, key_len)
                 write_slots = torch.full_like(slots, -1)
                 write_slots[positions] = slots[positions]
