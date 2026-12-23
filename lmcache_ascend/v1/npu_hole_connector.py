@@ -39,6 +39,9 @@ import lmcache_ascend.c_ops as lmc_ops
 
 logger = init_logger(__name__)
 
+# Only valid for a dense, fully overwritten layer of the Hole connector.
+OVERWRITE_HOLE_LAYER = object()
+
 
 def _env_enabled(name: str, default: bool) -> bool:
     raw_value = os.environ.get(name)
@@ -1018,6 +1021,7 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
             send_step_timed_ms = 0.0
             send_step_layer_id = None
 
+        overwrite = False
         for layer_id in range(self.num_layers + 2):
             if layer_id > 1:
                 flush_step_start = time.perf_counter()
@@ -1120,7 +1124,7 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
                         self.rope_stream.wait_stream(self.load_stream)
                     # else: global sync already ensured all streams idle
 
-                    if self.cache_positions:
+                    if self.cache_positions and not overwrite:
                         assert compute_gpu_buffer_obj.tensor is not None
                         compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
                             old_positions_full,
@@ -1130,6 +1134,7 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
 
                     if (
                         self.current_gap_positions.numel()
+                        and not overwrite
                         and not skip_gap_zeroing_for_request
                     ):
                         compute_gpu_buffer_obj.tensor[:, self.current_gap_positions] = (
@@ -1144,7 +1149,7 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
                 if self._reuse_timer_force_sync_enabled:
                     self.rope_stream.synchronize()
                 rope_zero_ms = (time.perf_counter() - rope_start) * 1000.0
-                if self.cache_positions:
+                if self.cache_positions and not overwrite:
                     self._emit_hole_reuse_timer(
                         "reuse_rope",
                         layer_id=layer_id - 1,
@@ -1152,6 +1157,7 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
                     )
                 if (
                     self.current_gap_positions.numel()
+                    and not overwrite
                     and not skip_gap_zeroing_for_request
                 ):
                     self._emit_hole_reuse_timer(
@@ -1186,6 +1192,13 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
             if layer_id < self.num_layers:
                 finalize_send_other()
                 memory_objs_layer = yield
+                overwrite = memory_objs_layer is OVERWRITE_HOLE_LAYER
+                if overwrite:
+                    # Preserve buffer lifetimes, event ordering and page flushes.
+                    # process_qkv overwrites both rows before attention reads them.
+                    if layer_id == 0 or prefix_start:
+                        raise ValueError("Cannot omit this Hole layer load")
+                    memory_objs_layer = ()
                 send_step_start = time.perf_counter()
                 send_step_timed_ms = 0.0
                 send_step_layer_id = layer_id
