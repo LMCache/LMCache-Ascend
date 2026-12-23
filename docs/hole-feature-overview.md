@@ -159,3 +159,41 @@ Known follow-up items include refactoring the inline pure-lookup construction in
 The feature is functional and behavior-stable on the current stack. The main remaining design questions are not about whether the feature works, but about how much of the hole-specific structure should be reshaped to match preferred upstream organization.
 
 The two most prominent examples are inline pure-lookup construction in the connector and the temporary trace_utils compatibility shim, both flagged in the relevant code comments. This port intentionally did not attempt heavy refactoring in those areas before maintainer review. The current code is meant to be readable, working, and explicit about where it diverges from upstream assumptions. Refactor scope should be set with maintainer input.
+
+## 9. Optional full K/V writeback before a single check
+
+With independently prefetched documents, dense layers compute contextualized
+keys and values for all tokens. By default, Hole blending writes only the
+gap rows into the request buffer. Enable full writeback to make the updated
+hit rows available to tail queries and decoding.
+
+```yaml
+blend_check_layers: [19]
+blend_recompute_ratios: [0.4]
+extra_config:
+  hole_full_kv_writeback: true
+```
+
+The option accepts a boolean and defaults to `false`. Layer indices start
+at zero. In this example, indices 1 through 18 copy all freshly computed
+K/V rows into the request buffer. Index 0 keeps the existing behavior.
+Index 19 still scores hits against the original cached keys. The check
+and subsequent sparse updates use the existing recomputation policy.
+
+Full writeback applies only to dense layers before a single check, with
+no skipped prefix and matching K/V buffer shapes. Other cases retain the
+existing behavior. The source document cache stays unchanged.
+
+With the layerwise NPU Hole connector, the same option also skips the
+host-to-device K/V copies for fully overwritten layers. The first layer
+confirms the dense layout and supplies the cached positions. The connector
+still rotates buffers, tracks stream dependencies and flushes the new
+rows to paged memory. It skips relocation of the old keys in those layers.
+Host lookups and reference releases still run. If a layer can no longer
+overwrite the entire buffer after an omitted load, the request fails
+before attention can read any stale rows.
+
+For the example above, a 36-layer model with uniform K/V sizes transfers
+18 layers of cached rows instead of 36. A check at index 1 skips no
+copies. The layer count estimates payload reduction only. Measure TTFT
+separately because loads and compute can overlap.

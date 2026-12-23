@@ -37,7 +37,10 @@ import torch
 # First Party
 from lmcache_ascend.v1.blend.models.hole import infer_hole_model_from_vllm
 from lmcache_ascend.v1.hole_segment_utils import HoleSegmentHelper
-from lmcache_ascend.v1.npu_hole_connector import VLLMBufferLayerwiseNPUHoleConnector
+from lmcache_ascend.v1.npu_hole_connector import (
+    OVERWRITE_HOLE_LAYER,
+    VLLMBufferLayerwiseNPUHoleConnector,
+)
 from lmcache_ascend.v1.timer import emit_timer as emit_trace_timer
 
 logger = init_logger(__name__)
@@ -103,6 +106,11 @@ class LMCBlenderHole:
             recomp_ratios=config.blend_recompute_ratios,
             thresholds=config.blend_thresholds,
         )
+        extra = getattr(config, "extra_config", None) or {}
+        self._full_kv_writeback = extra.get("hole_full_kv_writeback", False)
+        if not isinstance(self._full_kv_writeback, bool):
+            raise ValueError("hole_full_kv_writeback must be a boolean")
+        self._omit_load_until = 0
         self.metadata = HoleBlendMetadata()
         self.segment_helper = HoleSegmentHelper(config, cache_engine.metadata)
         self.gpu_connector.fused_rotary_emb = self.layerwise_model.fused_rotary_emb
@@ -857,7 +865,12 @@ class LMCBlenderHole:
                 (time.perf_counter() - storage_wait_start) * 1000.0,
             )
             consumer_send_start = time.perf_counter()
-            mem_obj_consumer.send(mem_objs_layer)
+            # The first forward verifies the layout before the next send.
+            # Keep the host lookup and release the same references either way.
+            if prefix_start:
+                self._omit_load_until = 0
+            omit = 0 < _layer_id < self._omit_load_until
+            mem_obj_consumer.send(OVERWRITE_HOLE_LAYER if omit else mem_objs_layer)
             self.emit_timer(
                 "reuse_consumer_send",
                 _layer_id,
@@ -949,6 +962,30 @@ class LMCBlenderHole:
             layer_id,
             (time.perf_counter() - qk_post_start) * 1000.0,
         )
+
+        checks = self.common_metadata.check_layers
+        dense = (
+            self._full_kv_writeback
+            and len(checks) == 1
+            and num_falses == 0
+            and self.metadata.buffer_indices is None
+            and old_k.shape == k.shape
+            and old_v.shape == v.shape
+        )
+        if layer_id == 0:
+            # Always load layer zero for the original RoPE positions. Only
+            # skip subsequent loads after observing a full dense forward.
+            self._omit_load_until = (
+                checks[0]
+                if dense
+                and 1 < checks[0] < self.num_layers
+                and q.numel() > 0
+                and isinstance(self.gpu_connector, VLLMBufferLayerwiseNPUHoleConnector)
+                else 0
+            )
+        write_all = dense and 0 < layer_id < checks[0]
+        if 0 < layer_id < self._omit_load_until and not write_all:
+            raise RuntimeError("Missing full K/V writeback after skipped Hole load")
 
         gap_positions_start = time.perf_counter()
         gap_positions = self.gpu_connector.get_gap_positions().to(q.device)
@@ -1162,16 +1199,21 @@ class LMCBlenderHole:
 
         if self.metadata.buffer_indices is None:
             gap_materialize_start = time.perf_counter()
-            self._materialize_gap_positions(
-                layer_id=layer_id,
-                old_k=old_k,
-                old_v=old_v,
-                k=k,
-                v=v,
-                gap_positions=forced_gap_positions,
-                num_falses=num_falses,
-                req_id=kwargs.get("req_id", self._trace_req_id),
-            )
+            if write_all:
+                old_k.copy_(k)
+                old_v.copy_(v)
+                k, v = old_k, old_v
+            else:
+                self._materialize_gap_positions(
+                    layer_id=layer_id,
+                    old_k=old_k,
+                    old_v=old_v,
+                    k=k,
+                    v=v,
+                    gap_positions=forced_gap_positions,
+                    num_falses=num_falses,
+                    req_id=kwargs.get("req_id", self._trace_req_id),
+                )
             self.emit_timer(
                 "blend_gap_materialize",
                 layer_id,
@@ -1355,6 +1397,7 @@ class LMCBlenderHole:
             self._active_timer_path = "hole"
             self._active_timer_load_mode = None
             self._active_num_falses = None
+            self._omit_load_until = 0
             self._active_test_hole_miss_start = None
             self._active_test_hole_prefix_end = None
             self._active_adaptive_topk_sections_abs = None
