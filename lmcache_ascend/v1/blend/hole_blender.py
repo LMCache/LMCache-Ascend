@@ -65,11 +65,13 @@ class HoleBlendMetadata:
     imp_indices: Optional[torch.Tensor] = None
     buffer_indices: Optional[torch.Tensor] = None
     positions: Optional[torch.Tensor] = None
+    full_write_layers: frozenset[int] = frozenset()
 
     def clean(self):
         self.imp_indices = None
         self.buffer_indices = None
         self.positions = None
+        self.full_write_layers = frozenset()
 
 
 class LMCBlenderHole:
@@ -110,7 +112,7 @@ class LMCBlenderHole:
         self._full_kv_writeback = extra.get("hole_full_kv_writeback", False)
         if not isinstance(self._full_kv_writeback, bool):
             raise ValueError("hole_full_kv_writeback must be a boolean")
-        self._omit_load_until = 0
+        self._logged_full_write_fallback = False
         self.metadata = HoleBlendMetadata()
         self.segment_helper = HoleSegmentHelper(config, cache_engine.metadata)
         self.gpu_connector.fused_rotary_emb = self.layerwise_model.fused_rotary_emb
@@ -747,6 +749,34 @@ class LMCBlenderHole:
             num_falses=num_falses,
         )
 
+    def _plan_full_write_layers(
+        self, num_falses: int, dense_rows: int
+    ) -> frozenset[int]:
+        """Decide once from the actual first forward, before any load is skipped."""
+        if not self._full_kv_writeback:
+            return frozenset()
+
+        checks = self.common_metadata.check_layers
+        connector = self.gpu_connector
+        if not checks or len(checks) != 1 or not 1 < checks[0] < self.num_layers:
+            reason = "no dense layer between metadata and a single check"
+        elif self.test_hole or self._active_test_hole_miss_start is not None:
+            reason = "TEST_HOLE is active"
+        elif not isinstance(connector, VLLMBufferLayerwiseNPUHoleConnector):
+            reason = "unsupported connector"
+        elif num_falses != 0 or connector.current_prefix_start != 0:
+            reason = "skipped prefix"
+        elif not dense_rows or dense_rows != connector.current_prefix_end:
+            reason = "incomplete KV coverage"
+        else:
+            # Index 0 supplies positions. The check still scores the old keys.
+            return frozenset(range(1, checks[0]))
+
+        if not self._logged_full_write_fallback:
+            logger.info("Falling back to standard Hole KV loading: %s", reason)
+            self._logged_full_write_fallback = True
+        return frozenset()
+
     def _sparse_retrieve_layer(
         self,
         tokens: torch.Tensor,
@@ -760,6 +790,7 @@ class LMCBlenderHole:
         source_offsets = []
         request_configs = kwargs.get("request_configs")
         prefix_start = kwargs.get("prefix_start", 0)
+        self.metadata.full_write_layers = frozenset()
         effective_hit_ranges = list(
             kwargs.get("effective_hit_ranges") or load_spec.hit_ranges
         )
@@ -865,11 +896,8 @@ class LMCBlenderHole:
                 (time.perf_counter() - storage_wait_start) * 1000.0,
             )
             consumer_send_start = time.perf_counter()
-            # The first forward verifies the layout before the next send.
-            # Keep the host lookup and release the same references either way.
-            if prefix_start:
-                self._omit_load_until = 0
-            omit = 0 < _layer_id < self._omit_load_until
+            # Keep host lookups and reference releases even for skipped copies.
+            omit = _layer_id in self.metadata.full_write_layers
             mem_obj_consumer.send(OVERWRITE_HOLE_LAYER if omit else mem_objs_layer)
             self.emit_timer(
                 "reuse_consumer_send",
@@ -963,29 +991,23 @@ class LMCBlenderHole:
             (time.perf_counter() - qk_post_start) * 1000.0,
         )
 
-        checks = self.common_metadata.check_layers
-        dense = (
-            self._full_kv_writeback
-            and len(checks) == 1
-            and num_falses == 0
-            and self.metadata.buffer_indices is None
-            and old_k.shape == k.shape
-            and old_v.shape == v.shape
-        )
-        if layer_id == 0:
-            # Always load layer zero for the original RoPE positions. Only
-            # skip subsequent loads after observing a full dense forward.
-            self._omit_load_until = (
-                checks[0]
-                if dense
-                and 1 < checks[0] < self.num_layers
-                and q.numel() > 0
-                and isinstance(self.gpu_connector, VLLMBufferLayerwiseNPUHoleConnector)
-                else 0
+        # The retriever and the writer consult the same request-local plan.
+        write_all = layer_id in self.metadata.full_write_layers
+        if (layer_id == 0 and self._full_kv_writeback) or write_all:
+            dense = (
+                self.metadata.buffer_indices is None
+                and num_falses == 0
+                and q.shape[0] == k.shape[0] == v.shape[0]
+                and k.shape == old_k.shape
+                and v.shape == old_v.shape
             )
-        write_all = dense and 0 < layer_id < checks[0]
-        if 0 < layer_id < self._omit_load_until and not write_all:
-            raise RuntimeError("Missing full K/V writeback after skipped Hole load")
+            if layer_id == 0:
+                self.metadata.full_write_layers = self._plan_full_write_layers(
+                    num_falses, q.shape[0] if dense else 0
+                )
+            elif not dense or q.shape[0] != self.gpu_connector.current_prefix_end:
+                # A fallback is no longer safe once the transfer was omitted.
+                raise RuntimeError("Missing full K/V writeback after skipped Hole load")
 
         gap_positions_start = time.perf_counter()
         gap_positions = self.gpu_connector.get_gap_positions().to(q.device)
@@ -1397,7 +1419,7 @@ class LMCBlenderHole:
             self._active_timer_path = "hole"
             self._active_timer_load_mode = None
             self._active_num_falses = None
-            self._omit_load_until = 0
+            self.metadata.full_write_layers = frozenset()
             self._active_test_hole_miss_start = None
             self._active_test_hole_prefix_end = None
             self._active_adaptive_topk_sections_abs = None

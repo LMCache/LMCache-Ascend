@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 # Third Party
+from lmcache.v1.memory_management import MemoryFormat
 import pytest
 import torch
 
 # First Party
-from lmcache_ascend.v1.blend.hole_blender import LMCBlenderHole
+from lmcache_ascend.v1.blend.hole_blender import HoleBlendMetadata, LMCBlenderHole
 from lmcache_ascend.v1.npu_hole_connector import (
     OVERWRITE_HOLE_LAYER,
     VLLMBufferLayerwiseNPUHoleConnector,
@@ -43,6 +45,7 @@ def test_sparse_retrieve_keeps_full_key_when_vllm_prefix_splits_hit_range():
         yield
 
     blender = LMCBlenderHole.__new__(LMCBlenderHole)
+    blender.metadata = HoleBlendMetadata()
     blender.cache_engine = cache_engine
     blender.gpu_connector = SimpleNamespace(batched_to_gpu=batched_to_gpu)
     blender.segment_helper = segment_helper
@@ -76,9 +79,9 @@ def test_slice_source_tokens_selects_suffix_from_full_cached_segment():
     assert torch.equal(source, torch.arange(128, 500))
 
 
-def _build_dense_blender(extra_config, checks):
+def _build_dense_blender(extra_config, checks, num_layers=6):
     model = Mock()
-    model.model.layers = [Mock() for _ in range(6)]
+    model.model.layers = [Mock() for _ in range(num_layers)]
     config = SimpleNamespace(
         extra_config=extra_config,
         blend_check_layers=checks,
@@ -93,6 +96,9 @@ def _build_dense_blender(extra_config, checks):
         infer.return_value.vllm_model = model
         blender = LMCBlenderHole(Mock(), Mock(), model, config)
     blender.emit_timer = Mock()
+    blender.gpu_connector = Mock(spec=VLLMBufferLayerwiseNPUHoleConnector)
+    blender.gpu_connector.current_prefix_start = 0
+    blender.gpu_connector.current_prefix_end = 5
     blender.test_hole = False
     return blender
 
@@ -114,6 +120,7 @@ def _build_dense_blender(extra_config, checks):
 def test_dense_pre_check_write(config, layer, checks, skip, full):
     blender = _build_dense_blender(config, checks)
     blender._active_num_falses = skip
+    blender.metadata.full_write_layers = blender._plan_full_write_layers(skip, 5)
     gap = torch.tensor([1, 3])
     blender.gpu_connector.get_gap_positions.return_value = gap
     k = torch.arange((5 + skip) * 4).view(-1, 4).float()
@@ -239,9 +246,11 @@ def test_hole_omit_loads_and_release_refs(
         yield
         yield
 
-    if compatible:
-        blender.gpu_connector = Mock(spec=VLLMBufferLayerwiseNPUHoleConnector)
+    if not compatible:
+        blender.gpu_connector = Mock()
     connector = blender.gpu_connector
+    connector.current_prefix_start = prefix
+    connector.current_prefix_end = 8
     connector.batched_to_gpu.return_value = consumer()
     connector.get_gap_positions.return_value = torch.tensor([1])
     spec = SimpleNamespace(
@@ -267,10 +276,160 @@ def test_hole_omit_loads_and_release_refs(
 
 def test_omitted_hole_load_requires_complete_overwrite():
     blender = _build_dense_blender({"hole_full_kv_writeback": True}, [3])
-    blender._omit_load_until = 3
+    blender.metadata.full_write_layers = frozenset({1, 2})
     q = torch.ones((5, 4))
     blender.gpu_connector.get_kv.return_value = (q.clone(), q[:-1].clone())
     with pytest.raises(RuntimeError, match="Missing full K/V writeback"):
         blender.process_qkv(
             q, q, q, q, 1, None, None, qk_post_processing=lambda q, k, *args: (q, k)
         )
+
+
+@pytest.mark.parametrize(
+    "checks,start,masked,rows,test_hole",
+    [
+        ([0], 0, 0, 5, False),
+        ([1], 0, 0, 5, False),
+        ([3, 4], 0, 0, 5, False),
+        ([3], 1, 0, 5, False),
+        ([3], 0, 1, 5, False),
+        ([3], 0, 0, 4, False),
+        ([3], 0, 0, 5, True),
+    ],
+)
+def test_ineligible_writeback_logs_once(checks, start, masked, rows, test_hole):
+    blender = _build_dense_blender({"hole_full_kv_writeback": True}, checks)
+    blender.gpu_connector.current_prefix_start = start
+    blender.test_hole = test_hole
+    with patch("lmcache_ascend.v1.blend.hole_blender.logger.info") as log:
+        for _ in range(2):
+            assert not blender._plan_full_write_layers(masked, rows)
+        log.assert_called_once()
+    blender.metadata.full_write_layers = frozenset({1, 2})
+    blender.metadata.clean()
+    assert not blender.metadata.full_write_layers
+
+
+def _cpu_hole_connector(slots, pages):
+    cls = VLLMBufferLayerwiseNPUHoleConnector
+    connector = cls.__new__(cls)
+    connector.kv_device = torch.device("cpu")
+    connector._prepare_transfer_context = Mock(return_value=slots)
+    buffers = [Mock(tensor=torch.empty_like(pages[0])) for _ in range(2)]
+    connector._allocate_gpu_buffers = Mock(return_value=buffers)
+    connector._buffer_flush_events = {}
+    connector._buffer_load_events = {}
+    connector._buffer_rope_events = {}
+    connector._buffer_scatter_events = {}
+    connector._emit_hole_reuse_timer = Mock()
+    connector._hole_skip_gap_zeroing_enabled = False
+    connector._hole_fine_grained_sync_enabled = True
+    connector._hole_fine_grained_sync_runtime_disabled = False
+    connector._reuse_timer_force_sync_enabled = False
+    connector._hole_assert_gaps_enabled = False
+    connector._gap_buffer_semantics = "hole"
+    connector.buffer_mapping = {}
+    connector.load_stream = Mock()
+    connector.rope_stream = Mock()
+    connector.flush_stream = Mock()
+    connector.cache_positions = True
+    connector.fused_rotary_emb = Mock(side_effect=lambda old, new, key: key)
+    connector.num_layers = len(pages)
+    connector.kvcaches = pages
+    connector.kv_format = Mock()
+    connector.vllm_two_major = False
+    return connector
+
+
+@pytest.mark.parametrize("check", [0, 1, 3, 19])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dense_writeback_reaches_pages_without_changing_sources(check, enabled):
+    """Run the real two-buffer pipeline with CPU stand-ins for device operations."""
+    layers = check + 2
+    slots = torch.tensor([5, 1, 3, 0, 4, 2])
+    pages = [torch.full((2, 6, 4), -1.0) for _ in range(layers)]
+    blender = _build_dense_blender({"hole_full_kv_writeback": enabled}, [check], layers)
+    full = frozenset(range(1, check)) if enabled else frozenset()
+    blender._active_num_falses = 0
+    blender._adaptive_topk_enabled = False
+    connector = blender.gpu_connector = _cpu_hole_connector(slots, pages)
+    blender.cache_engine.num_layers = layers
+    blender.segment_helper.make_cache_key.return_value = _CacheKey()
+    spec = SimpleNamespace(
+        hit_ranges=[(0, 2), (3, 6)], covered_tokens=6, location="LocalCPUBackend"
+    )
+    tasks = []
+    sources = []
+    cached = []
+    for layer, page in enumerate(pages):
+        old = torch.full_like(page, float(layer + 1))
+        old[0, 0] *= 50
+        old[1] += 20
+        cached.append(old)
+        chunks = []
+        for start, end in spec.hit_ranges:
+            meta = SimpleNamespace(
+                fmt=MemoryFormat.KV_2TD, cached_positions=torch.arange(end - start)
+            )
+            obj = Mock(tensor=old[:, start:end].clone(), metadata=meta)
+            sources.append((obj, obj.tensor.clone()))
+            chunks.append(obj)
+        task = Mock()
+        task.result.return_value = chunks
+        tasks.append(task)
+    storage = blender.cache_engine.storage_manager
+    storage.layerwise_batched_get.return_value = iter(tasks)
+
+    def flush(buffer, page, mapping, *args):
+        page.index_copy_(1, mapping, buffer)
+
+    module = "lmcache_ascend.v1.npu_hole_connector"
+    expected = []
+    with (
+        patch.object(torch.cuda, "stream", return_value=nullcontext()),
+        patch.object(torch.cuda, "current_stream", return_value=Mock()),
+        patch.object(torch, "npu", Mock(), create=True),
+        patch(f"{module}.trace_flow_enabled", return_value=False),
+        patch(f"{module}.lmc_ops.single_layer_kv_transfer", side_effect=flush),
+    ):
+        stream = blender._sparse_retrieve_layer(torch.arange(6), spec)
+        next(stream)
+        for layer in range(layers):
+            next(stream)
+            # Only row 2 is a hole. One of five hits wins by its old/new K delta.
+            # Row 0 has the largest norm but zero delta. Dropping the old K
+            # at the check would incorrectly select it instead of row 4.
+            k = torch.full((6, 4), float(layer + 1) * 2)
+            k[0] = cached[layer][0, 0]
+            k[4] *= 10
+            v = k + 1
+            rows = slice(None) if layer <= check else blender.metadata.imp_indices
+            out = blender.process_qkv(
+                k[rows],
+                k[rows],
+                v[rows],
+                k[rows],
+                layer,
+                None,
+                Mock(),
+                qk_post_processing=lambda q, k, *args: (q, k),
+            )
+            connector.record_scatter_done(layer)
+            assert len(out[0]) == (6 if layer < check else 2)
+            if layer >= check:
+                assert blender.metadata.imp_indices.tolist() == [2, 4]
+            updated = cached[layer].clone()
+            if layer in full:
+                updated = torch.stack((k, v))
+            else:
+                written = [2, 4] if layer >= check else [2]
+                updated[:, written] = torch.stack((k, v))[:, written]
+            expected.append(updated)
+        list(stream)
+    assert blender.metadata.full_write_layers == full
+    assert connector.fused_rotary_emb.call_count == layers - len(full)
+    for page, reference in zip(pages, expected, strict=True):
+        assert torch.equal(page[:, slots], reference)
+    for obj, original in sources:
+        assert torch.equal(obj.tensor, original)
+        obj.ref_count_down.assert_called_once_with()

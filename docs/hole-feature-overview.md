@@ -180,9 +180,13 @@ K/V rows into the request buffer. Index 0 keeps the existing behavior.
 Index 19 still scores hits against the original cached keys. The check
 and subsequent sparse updates use the existing recomputation policy.
 
-Full writeback applies only to dense layers before a single check, with
-no skipped prefix and matching K/V buffer shapes. Other cases retain the
-existing behavior. The source document cache stays unchanged.
+The first forward computes one request-local `full_write_layers` set for
+both writes and load omissions. This requires the layerwise NPU Hole
+connector, a single check with eligible preceding layers, no skipped prefix
+(`prefix_start == 0` and `num_falses == 0`), full coverage of the K/V
+buffer and `TEST_HOLE` disabled. If any condition fails, the set is empty
+and the original path is used. When the option is enabled, the blender
+logs the first fallback once. The source document cache stays unchanged.
 
 With the layerwise NPU Hole connector, the same option also skips the
 host-to-device K/V copies for fully overwritten layers. The first layer
