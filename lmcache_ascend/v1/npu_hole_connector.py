@@ -302,12 +302,13 @@ class VLLMBufferLayerwiseNPULegacyHoleConnector(VLLMBufferLayerwiseNPUConnector)
         )
 
         if self.cache_positions:
-            new_positions_full = torch.arange(
-                starts[0], ends[-1], dtype=torch.int64, device=self.kv_device
-            )
-            old_positions_full = torch.zeros(
-                (num_all_tokens,), dtype=torch.int64, device=self.kv_device
-            )
+            with torch.cuda.stream(self.load_stream):
+                new_positions_full = torch.arange(
+                    starts[0], ends[-1], dtype=torch.int64, device=self.kv_device
+                )
+                old_positions_full = torch.zeros(
+                    (num_all_tokens,), dtype=torch.int64, device=self.kv_device
+                )
 
         for layer_id in range(self.num_layers + 2):
             if layer_id > 1:
@@ -349,6 +350,12 @@ class VLLMBufferLayerwiseNPULegacyHoleConnector(VLLMBufferLayerwiseNPUConnector)
 
                 if self.cache_positions:
                     assert compute_gpu_buffer_obj.tensor is not None
+                    if layer_id == 1:
+                        # Legacy RoPE runs on the caller stream and may outlive
+                        # the generator that owns these load-stream allocations.
+                        consumer = torch.cuda.current_stream()
+                        new_positions_full.record_stream(consumer)
+                        old_positions_full.record_stream(consumer)
                     rope_start = time.perf_counter()
                     compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
                         old_positions_full,
@@ -950,14 +957,23 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
             gap_mask[local_start:local_end] = False
 
         self.current_gap_positions = torch.where(gap_mask)[0]
+        skip_gap_zeroing_for_request = (
+            self._hole_skip_gap_zeroing_enabled and self._gap_buffer_semantics == "hole"
+        )
+        if (
+            self.current_gap_positions.numel()
+            and not skip_gap_zeroing_for_request
+            and self._hole_fine_grained_sync_enabled
+            and not self._hole_fine_grained_sync_runtime_disabled
+        ):
+            # Only gap zeroing consumes this index on a different stream.
+            # Capture its producer here, before subsequent compute is queued.
+            self.rope_stream.wait_stream(torch.cuda.current_stream())
         self.current_hit_positions = torch.where(~gap_mask)[0]
         self._emit_hole_reuse_timer(
             "reuse_gap_mask",
             layer_id=0,
             duration_ms=(time.perf_counter() - gap_mask_start) * 1000.0,
-        )
-        skip_gap_zeroing_for_request = (
-            self._hole_skip_gap_zeroing_enabled and self._gap_buffer_semantics == "hole"
         )
         if trace_flow_enabled():
             trace_flow(
@@ -992,12 +1008,14 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
         )
 
         if self.cache_positions:
-            new_positions_full = torch.arange(
-                prefix_start, prefix_end, dtype=torch.int64, device=self.kv_device
-            )
-            old_positions_full = torch.zeros(
-                (num_all_tokens,), dtype=torch.int64, device=self.kv_device
-            )
+            # Initialize on the stream that fills cached positions before RoPE.
+            with torch.cuda.stream(self.load_stream):
+                new_positions_full = torch.arange(
+                    prefix_start, prefix_end, dtype=torch.int64, device=self.kv_device
+                )
+                old_positions_full = torch.zeros(
+                    (num_all_tokens,), dtype=torch.int64, device=self.kv_device
+                )
 
         send_step_start: float | None = None
         send_step_timed_ms = 0.0
