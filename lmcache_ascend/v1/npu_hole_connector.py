@@ -992,12 +992,14 @@ class VLLMBufferLayerwiseNPUHoleConnector(VLLMBufferLayerwiseNPUConnector):
         )
 
         if self.cache_positions:
-            new_positions_full = torch.arange(
-                prefix_start, prefix_end, dtype=torch.int64, device=self.kv_device
-            )
-            old_positions_full = torch.zeros(
-                (num_all_tokens,), dtype=torch.int64, device=self.kv_device
-            )
+            # Initialize on the stream that fills cached positions before RoPE.
+            with torch.cuda.stream(self.load_stream):
+                new_positions_full = torch.arange(
+                    prefix_start, prefix_end, dtype=torch.int64, device=self.kv_device
+                )
+                old_positions_full = torch.zeros(
+                    (num_all_tokens,), dtype=torch.int64, device=self.kv_device
+                )
 
         send_step_start: float | None = None
         send_step_timed_ms = 0.0
